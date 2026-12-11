@@ -20,7 +20,7 @@
 //! gain` must never fail or block because the proxy is mid-write.
 
 use crate::core::http;
-use crate::core::utils::tool_exists;
+use crate::core::utils::{resolved_command, tool_exists};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use std::path::PathBuf;
@@ -852,7 +852,8 @@ pub fn run_agent(agent: &ProxyAgent, args: &[String]) -> Result<i32> {
                 false
             }
         };
-    let mut cmd = Command::new(agent.name);
+    // `Command::new` would miss an npm-installed `.cmd` shim on Windows.
+    let mut cmd = resolved_command(agent.name);
     cmd.args(args);
     match launch_plan(existing.as_deref(), &base_url, daemon_up) {
         LaunchPlan::Proxied => {

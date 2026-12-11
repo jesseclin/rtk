@@ -1,13 +1,15 @@
-#![cfg(all(unix, feature = "engine"))]
+#![cfg(feature = "engine")]
 
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
+#[cfg(unix)]
 #[test]
 fn the_launcher_only_starts_the_proxy_for_its_own_route() {
+    use std::os::unix::fs::PermissionsExt;
+
     let dir = common::tempdir();
     let rtk = dir.path().join("rtk");
     // Keep an installed daemon beside the build binary out of this test.
@@ -63,4 +65,30 @@ fn the_launcher_only_starts_the_proxy_for_its_own_route() {
             "route {existing:?}: {stderr}"
         );
     }
+}
+
+/// npm installs agents as `.cmd` shims, which `Command::new` does not find.
+#[cfg(windows)]
+#[test]
+fn the_launcher_starts_an_agent_installed_as_a_cmd_shim() {
+    let dir = common::tempdir();
+    fs::write(
+        dir.path().join("claude.cmd"),
+        "@echo off\r\necho %1\r\nexit /b 7\r\n",
+    )
+    .expect("write shim");
+
+    let mut cmd = Command::new(common::rtk_command().get_program());
+    common::isolate_rtk(&mut cmd);
+    // A route that is not the daemon's, so nothing tries to start one.
+    let output = cmd
+        .args(["claude", "--help"])
+        .env("PATH", dir.path())
+        .env("ANTHROPIC_BASE_URL", "https://gateway.example/v1")
+        .output()
+        .expect("launch claude");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(7), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "--help");
 }

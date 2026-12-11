@@ -32,7 +32,10 @@ fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
 /// The installed OpenCode version banner, or `None` when there is none we can read.
 #[cfg(not(test))]
 fn opencode_version() -> Option<String> {
-    let out = std::process::Command::new("opencode")
+    // npm installs a `.cmd` shim on Windows, which `Command::new` would miss.
+    // Not `resolved_command`: it warns when absent, and OpenCode is optional here.
+    let path = crate::core::utils::resolve_binary("opencode").ok()?;
+    let out = std::process::Command::new(path)
         .arg("--version")
         .output()
         .ok()?;
