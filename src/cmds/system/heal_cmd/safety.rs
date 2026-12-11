@@ -14,9 +14,7 @@ pub enum SafetyViolation {
 }
 
 /// Standalone safe inspection, search, and reading utilities.
-const SAFE_STANDALONE_BINARIES: &[&str] = &[
-    "grep", "rg", "find", "cat", "ls", "file", "stat", "head", "tail",
-];
+const SAFE_STANDALONE_BINARIES: &[&str] = &["grep", "rg", "find", "cat", "ls", "head", "tail"];
 
 /// Tokens, flags, or subcommands that are strictly forbidden anywhere in argv.
 const FORBIDDEN_TOKENS: &[&str] = &[
@@ -134,29 +132,6 @@ pub fn is_eligible_argv(argv: &[String]) -> bool {
             };
             matches!(subcmd.as_str(), "test" | "check")
         }
-        "pytest" => true,
-        "npm" => {
-            let Some(subcmd) = argv.get(1) else {
-                return false;
-            };
-            matches!(subcmd.as_str(), "test" | "t")
-        }
-        "go" => {
-            let Some(subcmd) = argv.get(1) else {
-                return false;
-            };
-            subcmd == "test"
-        }
-        "make" => {
-            let Some(subcmd) = argv.get(1) else {
-                return false;
-            };
-            matches!(subcmd.as_str(), "test" | "check")
-                && argv
-                    .iter()
-                    .skip(2)
-                    .all(|a| a.starts_with('-') || a == "test" || a == "check")
-        }
         _ => false,
     }
 }
@@ -201,7 +176,7 @@ pub fn validate_healed_command(
         .unwrap_or(orig_raw_bin);
 
     match bin {
-        "git" | "cargo" | "npm" | "go" | "make" if original_argv.get(1) != healed_argv.get(1) => {
+        "git" | "cargo" if original_argv.get(1) != healed_argv.get(1) => {
             return Err(SafetyViolation::ForbiddenFlagOrToken(
                 "Subcommand drift not allowed".to_string(),
             ));
@@ -244,9 +219,6 @@ mod tests {
         assert!(is_eligible_command("git status"));
         assert!(is_eligible_command("git diff HEAD~1"));
         assert!(is_eligible_command("git log -n 5"));
-        assert!(is_eligible_command("pytest tests/"));
-        assert!(is_eligible_command("npm test"));
-        assert!(is_eligible_command("go test ./..."));
 
         // Destructive or ineligible commands rejected
         assert!(!is_eligible_command("rm -rf target/"));
@@ -282,7 +254,7 @@ mod tests {
                 actual: "rm".to_string(),
             })
         );
-        // Subcommand boundary for git/cargo/npm/go/make must also stay eligible
+        // Subcommand boundary for git/cargo must also stay eligible
         assert!(validate_healed_command(&orig, "cargo publish").is_err());
     }
 
@@ -361,16 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn test_make_and_git_branch_tight_safety() {
-        assert!(is_eligible_command("make test"));
-        assert!(is_eligible_command("make check -j4"));
-        assert!(!is_eligible_command("make clean test"));
-        assert!(!is_eligible_command("make test deploy"));
-
-        let orig_make = vec!["make".to_string(), "test".to_string()];
-        assert!(validate_healed_command(&orig_make, "make check").is_err());
-        assert!(validate_healed_command(&orig_make, "make test deploy").is_err());
-
+    fn test_git_branch_tight_safety() {
         assert!(is_eligible_command("git branch -a"));
         assert!(!is_eligible_command("git branch -D foo"));
         assert!(!is_eligible_command("git branch -f main HEAD~1"));

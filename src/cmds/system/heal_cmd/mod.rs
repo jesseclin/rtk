@@ -1,4 +1,5 @@
 pub mod client;
+pub mod rules;
 pub mod safety;
 
 use crate::core::config::{Config, ResolvedHealConfig};

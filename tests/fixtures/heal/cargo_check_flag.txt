@@ -1,0 +1,6 @@
+error: unexpected argument '--al-targets' found
+
+  tip: a similar argument exists: '--all-targets'
+
+Usage: cargo check --all-targets
+cargo check: 1 errors, 0 warnings (0 crates)
