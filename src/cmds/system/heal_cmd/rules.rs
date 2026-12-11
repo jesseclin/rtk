@@ -3,9 +3,6 @@
 //! Only such invocation errors are repairable: a command that ran correctly and
 //! then failed (a test failure, no matches) must not be rewritten.
 
-// Not called until healing is gated on these rules.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use crate::core::arg_tokenizer::{dashdash_index, tokenize};
 use regex::Regex;
 use std::path::Path;
@@ -168,7 +165,8 @@ pub fn detect(
                 Some(bare) => format!("--{}", bare.as_str()),
                 None => captures.name("arg")?.as_str().to_string(),
             };
-            let arg_index = only_argument(argv, first, &target, rule.kind)?;
+            let arg_index = only_argument(argv, first, &target, rule.kind)
+                .or_else(|| only_argument(argv, first, unquoted(&target)?, rule.kind))?;
             let suggestion = (rule.tool == "cargo")
                 .then(|| CARGO_TIP_RE.captures(stderr))
                 .flatten()
@@ -182,6 +180,13 @@ pub fn detect(
                 suggestion,
             })
         })
+}
+
+/// `name` without the single quotes GNU tools put around a name holding a space
+/// or another character a shell would read; `None` when it has none.
+fn unquoted(name: &str) -> Option<&str> {
+    let inner = name.strip_prefix('\'')?.strip_suffix('\'')?;
+    (!inner.contains('\'')).then_some(inner)
 }
 
 /// Index of the one argument from `first` on that the tool named; `None` when no
@@ -221,6 +226,7 @@ mod tests {
     const GREP_PATH: &str = include_str!("../../../../tests/fixtures/heal/grep_path.txt");
     const LS: &str = include_str!("../../../../tests/fixtures/heal/ls_path.txt");
     const CAT: &str = include_str!("../../../../tests/fixtures/heal/cat_path.txt");
+    const CAT_QUOTED: &str = include_str!("../../../../tests/fixtures/heal/cat_path_quoted.txt");
     const HEAD: &str = include_str!("../../../../tests/fixtures/heal/head_path.txt");
     const TAIL: &str = include_str!("../../../../tests/fixtures/heal/tail_path.txt");
     const FIND: &str = include_str!("../../../../tests/fixtures/heal/find_flag.txt");
@@ -325,6 +331,19 @@ mod tests {
             let found = assert_matches(cmd, 1, stderr, "cargo-flag", UnknownFlag, 2);
             assert_eq!(found.suggestion.as_deref(), Some("--all-targets"), "{cmd}");
         }
+    }
+
+    #[test]
+    fn matches_a_name_the_tool_quoted() {
+        // GNU cat quotes a name holding a space.
+        let argv = vec!["cat".to_string(), "my fil.txt".to_string()];
+        let found = detect(&argv, 1, b"", CAT_QUOTED).expect("rule matches");
+        assert_eq!((found.rule, found.arg_index), ("cat-path", 1));
+        // The quotes are not part of the name, unless the name has them.
+        let quoted = vec!["cat".to_string(), "'my fil.txt'".to_string()];
+        assert!(detect(&quoted, 1, b"", CAT_QUOTED).is_some());
+        let other = vec!["cat".to_string(), "my file.txt".to_string()];
+        assert!(detect(&other, 1, b"", CAT_QUOTED).is_none());
     }
 
     #[test]

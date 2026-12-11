@@ -1,111 +1,300 @@
+//! `rtk heal`: runs a command, and repairs it only when it was written wrongly.
+//!
+//! A rule names the one argument a tool rejected; the tool's own suggestion or
+//! a local model proposes a replacement; RTK validates it and checks it against
+//! the host's permission rules before running it once. Anything else, including
+//! every genuine failure, is returned exactly as it ran.
+
 pub mod client;
 pub mod fix;
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod policy;
 pub mod rules;
 pub mod safety;
 
-use crate::core::config::{Config, ResolvedHealConfig};
-use crate::core::shell::{Launch, command_from_args, display_command, program_name, spawn_failure};
+use crate::core::config::{self, Config, ResolvedHealConfig};
+use crate::core::shell::{
+    Launch, command_from_args, display_command, program_name, quote_word, spawn_failure,
+};
+use crate::core::tracking::{HealRecord, Tracker};
 use crate::core::user_dirs;
+use crate::discover::registry::rewrite_command;
+use crate::hooks::permissions::Host;
 use anyhow::{Context, Result};
+use client::ModelReply;
+use rules::{ErrorKind, InvocationError};
+use std::borrow::Cow;
 use std::io::{self, Write};
+use std::path::Path;
+use std::process::{Command, Output};
+use std::time::Instant;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HealOutcome {
-    pub stdout: String,
-    pub stderr: String,
-    pub exit_code: i32,
-    pub healed_to: Option<String>,
+/// The agent hosts `rtk heal` checks permission rules for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum HealHost {
+    Claude,
+    Codex,
+    Antigravity,
 }
 
-fn run_command_raw(command: &[String]) -> Result<(String, String, i32, bool)> {
-    match command_from_args(command, None).context("Failed to prepare command")? {
-        Launch::Ready(mut cmd) => {
-            let output = match cmd.output().context("Failed to execute command") {
-                Ok(out) => out,
-                Err(error) => {
-                    if let Some(outcome) = spawn_failure(program_name(command, None), &error) {
-                        return Ok((String::new(), outcome.message, outcome.code, false));
-                    }
-                    return Err(error);
-                }
-            };
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            let is_signal = output.status.code().is_none();
-            let exit_code = crate::core::utils::exit_code_from_output(&output, "heal");
-            Ok((stdout, stderr, exit_code, is_signal))
+impl From<HealHost> for Host {
+    fn from(host: HealHost) -> Self {
+        match host {
+            HealHost::Claude => Host::Claude,
+            HealHost::Codex => Host::Codex,
+            HealHost::Antigravity => Host::Antigravity,
         }
-        Launch::Unrunnable(outcome) => Ok((String::new(), outcome.message, outcome.code, false)),
     }
 }
 
-pub fn execute_with_config(command: &[String], cfg: &ResolvedHealConfig) -> Result<HealOutcome> {
-    let (stdout, stderr, exit_code, is_signal) = run_command_raw(command)?;
-    if exit_code == 0 || is_signal {
-        return Ok(HealOutcome {
-            stdout,
-            stderr,
-            exit_code,
-            healed_to: None,
-        });
+/// One run of a command, its output as bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ran {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: i32,
+    pub signalled: bool,
+}
+
+/// What `rtk heal` prints and exits with, and what it records.
+#[derive(Debug)]
+pub struct HealOutcome {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: i32,
+    /// `None` when there was nothing to repair.
+    pub record: Option<HealRecord>,
+}
+
+/// Run `command` through `run`, and repair it once if a rule says it was
+/// written wrongly. Every other result is returned as it ran.
+pub fn execute(
+    command: &[String],
+    cfg: &ResolvedHealConfig,
+    host: Host,
+    run: &dyn Fn(&[String]) -> Result<Ran>,
+) -> Result<HealOutcome> {
+    let first = run(command)?;
+    let stderr = String::from_utf8_lossy(&first.stderr).into_owned();
+    let error = (!first.signalled && safety::is_eligible_argv(command))
+        .then(|| rules::detect(command, first.exit_code, &first.stdout, &stderr))
+        .flatten();
+    let Some(error) = error else {
+        return Ok(original(first, None));
+    };
+
+    let bad = command[error.arg_index].as_str();
+    let mut record = HealRecord {
+        command: display_command(command),
+        rule: error.rule,
+        fix: None,
+        source: None,
+        outcome: "rejected",
+        model_ms: None,
+    };
+    let Some(replacement) = propose(command, &error, &stderr, cfg, host, &mut record) else {
+        return Ok(original(first, Some(record)));
+    };
+
+    let mut fixed = command.to_vec();
+    fixed[error.arg_index] = replacement;
+    let shown = display_command(&fixed);
+    record.fix = Some(shown.clone());
+    if !safety::is_eligible_argv(&fixed) {
+        return Ok(original(first, Some(record)));
+    }
+    if policy::blocked(&fixed, host) {
+        record.outcome = "refused";
+        let mut outcome = original(first, Some(record));
+        if !outcome.stderr.is_empty() && !outcome.stderr.ends_with(b"\n") {
+            outcome.stderr.push(b'\n');
+        }
+        let refusal = format!("rtk: not run, your rules cover it: {shown}\n");
+        outcome.stderr.extend_from_slice(refusal.as_bytes());
+        return Ok(outcome);
     }
 
-    // Check if command is eligible for healing
-    if !safety::is_eligible_argv(command) {
-        return Ok(HealOutcome {
-            stdout,
-            stderr,
-            exit_code,
-            healed_to: None,
-        });
+    // A rerun that cannot start, or fails the same way, leaves the original.
+    let second = match run(&fixed) {
+        Ok(second) => second,
+        Err(_) => {
+            record.outcome = "still_broken";
+            return Ok(original(first, Some(record)));
+        }
+    };
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    if rules::detect(&fixed, second.exit_code, &second.stdout, &second_stderr).is_some() {
+        record.outcome = "still_broken";
+        return Ok(original(first, Some(record)));
     }
 
-    // If stderr is empty (e.g. grep found no matches with exit 1), there is no error diagnosis to heal.
-    if stderr.trim().is_empty() {
-        return Ok(HealOutcome {
-            stdout,
-            stderr,
-            exit_code,
-            healed_to: None,
-        });
-    }
-
-    let cwd = user_dirs::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| ".".to_string());
-    let orig_display = display_command(command);
-
-    if let Some(healed_str) =
-        client::request_healed_command(cfg, &cwd, &orig_display, exit_code, &stderr)
-        && let Ok(healed_argv) = safety::validate_healed_command(command, &healed_str)
-        && let Ok((healed_out, healed_err, healed_code, _)) = run_command_raw(&healed_argv)
-        && healed_code == 0
-    {
-        let banner = format!("[rtk: auto-corrected to `{healed_str}`]\n");
-        return Ok(HealOutcome {
-            stdout: format!("{banner}{healed_out}"),
-            stderr: healed_err,
-            exit_code: 0,
-            healed_to: Some(healed_str),
-        });
-    }
-
-    // Fail open: return the original outcome
+    record.outcome = "fixed";
+    let banner = match error.kind {
+        ErrorKind::UnknownFlag => format!(
+            "[rtk: `{bad}` is not a {} option; ran `{shown}`]\n",
+            error.tool
+        ),
+        ErrorKind::MissingPath => format!("[rtk: `{bad}` does not exist; ran `{shown}`]\n"),
+    };
+    let mut stdout = banner.into_bytes();
+    stdout.extend_from_slice(&second.stdout);
     Ok(HealOutcome {
         stdout,
-        stderr,
-        exit_code,
-        healed_to: None,
+        stderr: second.stderr,
+        exit_code: second.exit_code,
+        record: Some(record),
     })
+}
+
+/// What `ran` printed and exited with, unchanged.
+fn original(ran: Ran, record: Option<HealRecord>) -> HealOutcome {
+    HealOutcome {
+        stdout: ran.stdout,
+        stderr: ran.stderr,
+        exit_code: ran.exit_code,
+        record,
+    }
+}
+
+/// The argument to put in place of the one `error` names, once validated: the
+/// tool's own suggestion, or the model's. `None` when there is none; `record`
+/// says why and where an answer came from.
+fn propose(
+    command: &[String],
+    error: &InvocationError,
+    stderr: &str,
+    cfg: &ResolvedHealConfig,
+    host: Host,
+    record: &mut HealRecord,
+) -> Option<String> {
+    let bad = command[error.arg_index].as_str();
+    let cwd = user_dirs::current_dir().ok()?;
+    let candidates = match error.kind {
+        ErrorKind::UnknownFlag => {
+            if let Some(suggestion) = error.suggestion.as_deref() {
+                // The tool names the flag alone; the value stays as written.
+                let suggestion = match bad.split_once('=') {
+                    Some((_, value)) if !suggestion.contains('=') => {
+                        format!("{suggestion}={value}")
+                    }
+                    _ => suggestion.to_string(),
+                };
+                if fix::valid_flag(command, bad, &suggestion) {
+                    record.source = Some("tool");
+                    return Some(suggestion);
+                }
+            }
+            Vec::new()
+        }
+        ErrorKind::MissingPath => {
+            // `read_denied` sees a path and its parents, not what a search
+            // reads below a directory.
+            let searches_below =
+                matches!(error.tool, "grep" | "rg") && policy::has_read_rules(host);
+            let denied =
+                |path: &Path| policy::read_denied(path, host) || (searches_below && path.is_dir());
+            let candidates = fix::path_candidates(&cwd, bad, &denied);
+            if candidates.is_empty() {
+                return None;
+            }
+            candidates
+        }
+    };
+
+    let command_line = display_command(command);
+    let cwd = cwd.display().to_string();
+    let request = client::RepairRequest {
+        cwd: &cwd,
+        command: &command_line,
+        bad_arg: bad,
+        stderr,
+        candidates: &candidates,
+    };
+    let started = Instant::now();
+    let reply = client::request_replacement(cfg, &request);
+    record.model_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    record.source = Some("model");
+    let replacement = match reply {
+        ModelReply::Replacement(replacement) => replacement,
+        ModelReply::Invalid => return None,
+        ModelReply::Unavailable => {
+            record.outcome = "model_unavailable";
+            return None;
+        }
+    };
+    let valid = match error.kind {
+        ErrorKind::UnknownFlag => fix::valid_flag(command, bad, &replacement),
+        ErrorKind::MissingPath => candidates.contains(&replacement),
+    };
+    valid.then_some(replacement)
+}
+
+/// Run `argv` the way RTK runs it with heal off: through its filter when
+/// `rtk rewrite` has one, else as it is.
+fn run_filtered(argv: &[String]) -> Result<Ran> {
+    let Some(args) = filtered_argv(argv) else {
+        return run_raw(argv);
+    };
+    let exe = std::env::current_exe().context("Failed to locate the rtk executable")?;
+    let output = Command::new(exe)
+        .args(&args)
+        .output()
+        .context("Failed to run the filtered command")?;
+    Ok(ran_from(output))
+}
+
+/// The arguments for `rtk` that run `argv` through its filter. `None` when
+/// there is no filter, or when an argument would have to be quoted to pass
+/// through the rewrite as a string: running it raw cannot change it.
+fn filtered_argv(argv: &[String]) -> Option<Vec<String>> {
+    let plain = |word: &str| matches!(quote_word(word), Cow::Borrowed(_));
+    if argv.is_empty() || !argv.iter().all(|arg| plain(arg)) {
+        return None;
+    }
+    let (excluded, prefixes) = config::hook_rewrite_params();
+    let rewritten = rewrite_command(&display_command(argv), &excluded, &prefixes)?;
+    let words: Vec<&str> = rewritten.split(' ').collect();
+    match words.as_slice() {
+        ["rtk", subcommand, ..] if *subcommand != "heal" && words.iter().all(|w| plain(w)) => {
+            Some(words[1..].iter().map(|w| w.to_string()).collect())
+        }
+        _ => None,
+    }
+}
+
+fn ran_from(output: Output) -> Ran {
+    Ran {
+        exit_code: crate::core::utils::exit_code_from_output(&output, "heal"),
+        signalled: output.status.code().is_none(),
+        stdout: output.stdout,
+        stderr: output.stderr,
+    }
+}
+
+fn run_raw(command: &[String]) -> Result<Ran> {
+    let unrunnable = |message: String, code| Ran {
+        stdout: Vec::new(),
+        stderr: message.into_bytes(),
+        exit_code: code,
+        signalled: false,
+    };
+    match command_from_args(command, None).context("Failed to prepare command")? {
+        Launch::Ready(mut cmd) => match cmd.output().context("Failed to execute command") {
+            Ok(output) => Ok(ran_from(output)),
+            Err(error) => match spawn_failure(program_name(command, None), &error) {
+                Some(outcome) => Ok(unrunnable(outcome.message, outcome.code)),
+                None => Err(error),
+            },
+        },
+        Launch::Unrunnable(outcome) => Ok(unrunnable(outcome.message, outcome.code)),
+    }
 }
 
 pub fn run(
     command: &[String],
+    host: Host,
     timeout_ms: Option<u64>,
     model: Option<&str>,
-    _verbose: u8,
+    verbose: u8,
 ) -> Result<i32> {
     let base_cfg = Config::load()
         .map(|c| c.heal.resolve())
@@ -119,12 +308,16 @@ pub fn run(
         timeout_ms: timeout_ms.unwrap_or(base_cfg.timeout_ms),
     };
 
-    let outcome = execute_with_config(command, &cfg)?;
-    if !outcome.stdout.is_empty() {
-        let _ = io::stdout().write_all(outcome.stdout.as_bytes());
-    }
-    if !outcome.stderr.is_empty() {
-        let _ = io::stderr().write_all(outcome.stderr.as_bytes());
+    let outcome = execute(command, &cfg, host, &run_filtered)?;
+    let _ = io::stdout().write_all(&outcome.stdout);
+    let _ = io::stderr().write_all(&outcome.stderr);
+
+    if let Some(record) = &outcome.record {
+        if verbose > 0 {
+            eprintln!("rtk heal: {} ({})", record.outcome, record.rule);
+        }
+        // A heal that cannot be recorded still ran.
+        let _ = Tracker::new().and_then(|tracker| tracker.record_heal(record));
     }
 
     Ok(outcome.exit_code)
@@ -133,102 +326,425 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::config::ResolvedHealConfig;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::thread;
+    use crate::core::http::test_server::serve_once;
+    use crate::core::test_isolation;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::path::Path;
 
-    #[test]
-    fn test_pass_through_on_zero_makes_no_http_calls() {
-        let cfg = ResolvedHealConfig {
+    const GIT_LOG: &str = include_str!("../../../../tests/fixtures/heal/git_log_flag.txt");
+    const CARGO_TEST: &str = include_str!("../../../../tests/fixtures/heal/cargo_test_flag.txt");
+    const LS: &str = include_str!("../../../../tests/fixtures/heal/ls_path.txt");
+    const GREP_PATH: &str = include_str!("../../../../tests/fixtures/heal/grep_path.txt");
+    const CAT_QUOTED: &str = include_str!("../../../../tests/fixtures/heal/cat_path_quoted.txt");
+
+    fn argv(cmd: &str) -> Vec<String> {
+        cmd.split_whitespace().map(String::from).collect()
+    }
+
+    fn ran(stdout: &[u8], stderr: &str, exit_code: i32) -> Ran {
+        Ran {
+            stdout: stdout.to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+            exit_code,
+            signalled: false,
+        }
+    }
+
+    fn unreachable() -> ResolvedHealConfig {
+        model_at("http://127.0.0.1:1/v1".to_string())
+    }
+
+    fn model_at(endpoint: String) -> ResolvedHealConfig {
+        ResolvedHealConfig {
             enabled: true,
-            endpoint: "http://127.0.0.1:1".to_string(), // unreachable port
+            endpoint,
             model: "test".to_string(),
             api_key: None,
-            timeout_ms: 100,
+            timeout_ms: 2000,
+        }
+    }
+
+    /// A model that answers `content` once, and what `execute` made of `command`
+    /// whose runs return `runs` in turn. Also the argv of every run.
+    fn heal_with(
+        cfg: &ResolvedHealConfig,
+        command: &[String],
+        runs: Vec<Ran>,
+    ) -> (HealOutcome, Vec<Vec<String>>) {
+        let calls = RefCell::new(Vec::new());
+        let runs = RefCell::new(VecDeque::from(runs));
+        let run = |argv: &[String]| {
+            calls.borrow_mut().push(argv.to_vec());
+            Ok(runs
+                .borrow_mut()
+                .pop_front()
+                .expect("no more runs expected"))
         };
-        let cmd = vec!["git".to_string(), "status".to_string()];
-        let out = execute_with_config(&cmd, &cfg).expect("execution succeeds");
-        assert_eq!(out.exit_code, 0);
-        assert!(out.healed_to.is_none());
+        let outcome = execute(command, cfg, Host::Claude, &run).expect("execute");
+        (outcome, calls.into_inner())
+    }
+
+    /// [`heal_with`] against a model that answers `content`.
+    fn heal_by_model(
+        content: &str,
+        command: &[String],
+        runs: Vec<Ran>,
+    ) -> (HealOutcome, Vec<Vec<String>>) {
+        let body = serde_json::json!({"choices": [{"message": {"content": content}}]});
+        let (port, _server) = serve_once(body.to_string());
+        heal_with(
+            &model_at(format!("http://127.0.0.1:{port}/v1")),
+            command,
+            runs,
+        )
+    }
+
+    /// Runs `f` in a project directory of its own, with a home of its own.
+    fn in_project<R>(f: impl FnOnce(&Path) -> R) -> R {
+        let tmp = test_isolation::tempdir();
+        let home = tmp.path().join("home");
+        let project = tmp.path().join("project");
+        fs::create_dir_all(&home).expect("mkdir");
+        fs::create_dir_all(project.join(".git")).expect("mkdir");
+        let _cwd = test_isolation::enter(&project);
+        test_isolation::with_root(&home, || f(&project))
+    }
+
+    fn claude_rules(project: &Path, permissions: &str) {
+        let dir = project.join(".claude");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join("settings.json"),
+            format!(r#"{{"permissions":{permissions}}}"#),
+        )
+        .expect("write");
+    }
+
+    fn outcome_of(outcome: &HealOutcome) -> &'static str {
+        outcome.record.as_ref().expect("a record").outcome
+    }
+
+    fn text(bytes: &[u8]) -> &str {
+        std::str::from_utf8(bytes).expect("utf-8")
     }
 
     #[test]
-    fn test_heal_success_prepends_banner_and_exits_zero() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf);
-                let body =
-                    r#"{"choices":[{"message":{"content":"<command>git status</command>"}}]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
+    fn success_is_byte_identical() {
+        in_project(|_| {
+            let stdout = b"\xff\xfe not utf-8\n".as_slice();
+            let (outcome, calls) = heal_with(
+                &unreachable(),
+                &argv("git log -3"),
+                vec![ran(stdout, "", 0)],
+            );
+            assert_eq!(outcome.stdout, stdout);
+            assert_eq!(outcome.exit_code, 0);
+            assert!(outcome.record.is_none());
+            assert_eq!(calls.len(), 1);
         });
-
-        let cfg = ResolvedHealConfig {
-            enabled: true,
-            endpoint: format!("http://{addr}/v1"),
-            model: "test".to_string(),
-            api_key: None,
-            timeout_ms: 1000,
-        };
-        let cmd = vec![
-            "git".to_string(),
-            "status".to_string(),
-            "--not-a-real-flag-xyz".to_string(),
-        ];
-        let out = execute_with_config(&cmd, &cfg).expect("execution succeeds");
-        assert_eq!(out.exit_code, 0);
-        assert_eq!(out.healed_to.as_deref(), Some("git status"));
-        assert!(
-            out.stdout
-                .starts_with("[rtk: auto-corrected to `git status`]\n")
-        );
     }
 
     #[test]
-    fn test_heal_fail_open_returns_original_stderr_and_code() {
-        let cfg = ResolvedHealConfig {
-            enabled: true,
-            endpoint: "http://127.0.0.1:1".to_string(), // unreachable -> fail open
-            model: "test".to_string(),
-            api_key: None,
-            timeout_ms: 50,
-        };
-        let cmd = vec![
-            "git".to_string(),
-            "status".to_string(),
-            "--not-a-real-flag-xyz".to_string(),
-        ];
-        let out = execute_with_config(&cmd, &cfg).expect("execution succeeds");
-        assert_ne!(out.exit_code, 0);
-        assert!(out.healed_to.is_none());
-        assert!(out.stderr.contains("not-a-real-flag-xyz"));
+    fn real_failure_makes_no_request() {
+        in_project(|_| {
+            let stderr = "thread 'x' panicked: No such file or directory (os error 2)\n";
+            let stdout = b"test result: FAILED. 1 failed\n".as_slice();
+            let (outcome, calls) = heal_with(
+                &unreachable(),
+                &argv("cargo test"),
+                vec![ran(stdout, stderr, 101)],
+            );
+            assert!(outcome.record.is_none());
+            assert_eq!(
+                (outcome.stdout.as_slice(), text(&outcome.stderr)),
+                (stdout, stderr)
+            );
+            assert_eq!(outcome.exit_code, 101);
+            assert_eq!(calls.len(), 1);
+        });
     }
 
     #[test]
-    fn test_heal_empty_stderr_fails_open_without_calling_llm() {
-        let cfg = ResolvedHealConfig {
-            enabled: true,
-            endpoint: "http://127.0.0.1:1".to_string(), // unreachable port
-            model: "test".to_string(),
-            api_key: None,
-            timeout_ms: 5000,
-        };
-        let cmd = vec![
-            "grep".to_string(),
-            "this_string_definitely_does_not_exist_xyz_123".to_string(),
-            "Cargo.toml".to_string(),
-        ];
-        let out = execute_with_config(&cmd, &cfg).expect("execution succeeds");
-        assert_eq!(out.exit_code, 1);
-        assert!(out.healed_to.is_none());
+    fn tool_suggestion_skips_the_model() {
+        in_project(|_| {
+            let (outcome, calls) = heal_with(
+                &unreachable(),
+                &argv("cargo test --al-targets"),
+                vec![ran(b"", CARGO_TEST, 1), ran(b"ok\n", "", 0)],
+            );
+            let record = outcome.record.as_ref().expect("a record");
+            assert_eq!(record.source, Some("tool"));
+            assert_eq!(record.outcome, "fixed");
+            assert_eq!(record.model_ms, None);
+            assert_eq!(calls[1], argv("cargo test --all-targets"));
+        });
+    }
+
+    #[test]
+    fn fixed_command_that_fails_keeps_its_exit_code() {
+        in_project(|_| {
+            let failures = b"test a ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n";
+            let (outcome, _) = heal_with(
+                &unreachable(),
+                &argv("cargo test --al-targets"),
+                vec![ran(b"", CARGO_TEST, 1), ran(failures, "", 101)],
+            );
+            assert_eq!(outcome.exit_code, 101);
+            let banner =
+                "[rtk: `--al-targets` is not a cargo option; ran `cargo test --all-targets`]\n";
+            assert_eq!(text(&outcome.stdout), format!("{banner}{}", text(failures)));
+            assert_eq!(outcome_of(&outcome), "fixed");
+        });
+    }
+
+    #[test]
+    fn model_fixes_a_flag_with_the_flag_banner() {
+        in_project(|_| {
+            let log = "abc1234 fix: a\n";
+            let (outcome, calls) = heal_by_model(
+                "<replacement>--oneline</replacement>",
+                &argv("git log --onelin -3"),
+                vec![ran(b"", GIT_LOG, 128), ran(log.as_bytes(), "", 0)],
+            );
+            assert_eq!(
+                text(&outcome.stdout),
+                format!("[rtk: `--onelin` is not a git option; ran `git log --oneline -3`]\n{log}")
+            );
+            assert_eq!(outcome.exit_code, 0);
+            assert_eq!(calls[1], argv("git log --oneline -3"));
+            let record = outcome.record.as_ref().expect("a record");
+            assert_eq!(
+                (record.outcome, record.source, record.rule),
+                ("fixed", Some("model"), "git-flag")
+            );
+            assert_eq!(record.command, "git log --onelin -3");
+            assert_eq!(record.fix.as_deref(), Some("git log --oneline -3"));
+            assert!(record.model_ms.is_some());
+        });
+    }
+
+    #[test]
+    fn model_fixes_a_path_with_the_path_banner() {
+        in_project(|project| {
+            fs::create_dir(project.join("src")).expect("mkdir");
+            let (outcome, calls) = heal_by_model(
+                "<replacement>src</replacement>",
+                &argv("ls srcc"),
+                vec![ran(b"", LS, 2), ran(b"main.rs\n", "", 0)],
+            );
+            assert_eq!(
+                text(&outcome.stdout),
+                "[rtk: `srcc` does not exist; ran `ls src`]\nmain.rs\n"
+            );
+            assert_eq!(calls[1], argv("ls src"));
+        });
+    }
+
+    #[test]
+    fn still_broken_returns_the_original() {
+        in_project(|_| {
+            let (outcome, calls) = heal_by_model(
+                "<replacement>--oneline</replacement>",
+                &argv("git log --onelin -3"),
+                vec![
+                    ran(b"", GIT_LOG, 128),
+                    ran(b"", "fatal: unrecognized argument: --oneline\n", 128),
+                ],
+            );
+            assert_eq!(outcome.stdout, b"");
+            assert_eq!(text(&outcome.stderr), GIT_LOG);
+            assert_eq!(outcome.exit_code, 128);
+            assert_eq!(outcome_of(&outcome), "still_broken");
+            assert_eq!(calls.len(), 2);
+        });
+    }
+
+    #[test]
+    fn prose_reply_is_rejected() {
+        in_project(|_| {
+            let (outcome, calls) = heal_by_model(
+                "Use --oneline instead.",
+                &argv("git log --onelin -3"),
+                vec![ran(b"", GIT_LOG, 128)],
+            );
+            assert_eq!(outcome_of(&outcome), "rejected");
+            assert_eq!(text(&outcome.stderr), GIT_LOG);
+            assert_eq!(outcome.exit_code, 128);
+            assert_eq!(calls.len(), 1);
+        });
+    }
+
+    #[test]
+    fn two_arguments_are_rejected() {
+        in_project(|_| {
+            let (outcome, calls) = heal_by_model(
+                "<replacement>--oneline -p</replacement>",
+                &argv("git log --onelin -3"),
+                vec![ran(b"", GIT_LOG, 128)],
+            );
+            assert_eq!(outcome_of(&outcome), "rejected");
+            assert_eq!(calls.len(), 1);
+        });
+    }
+
+    #[test]
+    fn unreachable_model_is_recorded() {
+        in_project(|_| {
+            let (outcome, calls) = heal_with(
+                &unreachable(),
+                &argv("git log --onelin -3"),
+                vec![ran(b"", GIT_LOG, 128)],
+            );
+            assert_eq!(outcome_of(&outcome), "model_unavailable");
+            assert_eq!(text(&outcome.stderr), GIT_LOG);
+            assert_eq!(calls.len(), 1);
+        });
+    }
+
+    #[test]
+    fn refused_command_is_not_run() {
+        in_project(|project| {
+            claude_rules(project, r#"{"deny":["Bash(git log --oneline:*)"]}"#);
+            let (outcome, calls) = heal_by_model(
+                "<replacement>--oneline</replacement>",
+                &argv("git log --onelin -3"),
+                vec![ran(b"", GIT_LOG, 128)],
+            );
+            assert_eq!(calls.len(), 1);
+            assert_eq!(outcome_of(&outcome), "refused");
+            assert_eq!(outcome.exit_code, 128);
+            let stderr = text(&outcome.stderr);
+            assert!(stderr.starts_with(GIT_LOG));
+            assert!(
+                stderr.ends_with("rtk: not run, your rules cover it: git log --oneline -3\n"),
+                "{stderr}"
+            );
+        });
+    }
+
+    #[test]
+    fn spaced_file_name_stays_one_argument() {
+        in_project(|project| {
+            fs::write(project.join("my file.txt"), "hello\n").expect("write");
+            let command = vec!["cat".to_string(), "my fil.txt".to_string()];
+            let (outcome, calls) = heal_by_model(
+                "<replacement>my file.txt</replacement>",
+                &command,
+                vec![ran(b"", CAT_QUOTED, 1), ran(b"hello\n", "", 0)],
+            );
+            assert_eq!(calls[1], ["cat", "my file.txt"]);
+            assert_eq!(
+                text(&outcome.stdout),
+                "[rtk: `my fil.txt` does not exist; ran `cat 'my file.txt'`]\nhello\n"
+            );
+        });
+    }
+
+    #[test]
+    fn path_error_without_candidates_makes_no_request() {
+        in_project(|_| {
+            // An unreachable model would be recorded as unavailable.
+            let (outcome, calls) =
+                heal_with(&unreachable(), &argv("ls srcc"), vec![ran(b"", LS, 2)]);
+            let record = outcome.record.as_ref().expect("a record");
+            assert_eq!((record.outcome, record.source), ("rejected", None));
+            assert_eq!(record.model_ms, None);
+            assert_eq!(calls.len(), 1);
+        });
+    }
+
+    #[test]
+    fn model_path_answer_must_be_a_candidate() {
+        in_project(|project| {
+            for dir in ["src", "docs"] {
+                fs::create_dir(project.join(dir)).expect("mkdir");
+            }
+            let (outcome, calls) = heal_by_model(
+                "<replacement>docs</replacement>",
+                &argv("ls srcc"),
+                vec![ran(b"", LS, 2)],
+            );
+            assert_eq!(outcome_of(&outcome), "rejected");
+            assert_eq!(calls.len(), 1);
+        });
+    }
+
+    #[test]
+    fn search_is_not_pointed_at_a_directory_when_reads_are_restricted() {
+        in_project(|project| {
+            fs::create_dir(project.join("src")).expect("mkdir");
+            claude_rules(project, r#"{"deny":["Read(.env)"]}"#);
+            let (outcome, calls) = heal_with(
+                &unreachable(),
+                &argv("grep -rn foo srcc"),
+                vec![ran(b"", GREP_PATH, 2)],
+            );
+            let record = outcome.record.as_ref().expect("a record");
+            assert_eq!((record.outcome, record.source), ("rejected", None));
+            assert_eq!(calls.len(), 1);
+        });
+        // Without read rules the directory is offered.
+        in_project(|project| {
+            fs::create_dir(project.join("src")).expect("mkdir");
+            let (outcome, calls) = heal_by_model(
+                "<replacement>src</replacement>",
+                &argv("grep -rn foo srcc"),
+                vec![ran(b"", GREP_PATH, 2), ran(b"src/a:1:foo\n", "", 0)],
+            );
+            assert_eq!(outcome_of(&outcome), "fixed");
+            assert_eq!(calls[1], argv("grep -rn foo src"));
+        });
+    }
+
+    #[test]
+    fn a_denied_path_is_never_offered() {
+        in_project(|project| {
+            fs::create_dir(project.join("secret")).expect("mkdir");
+            claude_rules(project, r#"{"deny":["Read(secret)"]}"#);
+            let (outcome, calls) = heal_with(
+                &unreachable(),
+                &argv("ls secrte"),
+                vec![ran(
+                    b"",
+                    "ls: cannot access 'secrte': No such file or directory\n",
+                    2,
+                )],
+            );
+            assert_eq!(outcome_of(&outcome), "rejected");
+            assert_eq!(calls.len(), 1);
+        });
+    }
+
+    #[test]
+    fn signalled_run_is_returned_as_is() {
+        in_project(|_| {
+            let mut killed = ran(b"", GIT_LOG, 128);
+            killed.signalled = true;
+            let (outcome, calls) =
+                heal_with(&unreachable(), &argv("git log --onelin"), vec![killed]);
+            assert!(outcome.record.is_none());
+            assert_eq!(calls.len(), 1);
+        });
+    }
+
+    #[test]
+    fn filtered_argv_keeps_every_argument_or_runs_raw() {
+        let rtk = filtered_argv(&argv("git log --oneline -3")).expect("rtk git");
+        assert_eq!(rtk, argv("git log --oneline -3"));
+        // Quoting would have to survive a round trip through a string.
+        for command in [
+            vec!["cat".to_string(), "my file.txt".to_string()],
+            vec!["grep".to_string(), "a*".to_string(), "src".to_string()],
+            vec!["grep".to_string(), "$HOME".to_string(), "src".to_string()],
+            vec!["grep".to_string(), "it's".to_string(), "src".to_string()],
+            vec!["ls".to_string(), String::new()],
+        ] {
+            assert_eq!(filtered_argv(&command), None, "{command:?}");
+        }
+        // No filter for it.
+        assert_eq!(filtered_argv(&argv("zq-no-such-tool a")), None);
+        assert_eq!(filtered_argv(&[]), None);
     }
 }

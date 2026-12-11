@@ -4,9 +4,6 @@
 //! taken to be hostile: a flag must be a near-identical spelling of the one the
 //! user wrote, and a path must be one that is already inside the directory.
 
-// Not called until the repair flow uses these checks.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use super::safety::is_forbidden;
 use crate::core::arg_tokenizer::{TokenKind, tokenize};
 use ignore::WalkBuilder;

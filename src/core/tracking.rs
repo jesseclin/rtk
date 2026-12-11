@@ -159,7 +159,6 @@ fn warn_if_missing_table(context: &str, err: &anyhow::Error) {
 }
 
 /// One `rtk heal` attempt, as stored in the `heals` table.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub struct HealRecord {
     pub command: String,
@@ -1480,7 +1479,6 @@ impl Tracker {
     }
 
     /// Record one `rtk heal` attempt. Local only: telemetry never reads this table.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn record_heal(&self, record: &HealRecord) -> Result<()> {
         self.conn
             .execute(
