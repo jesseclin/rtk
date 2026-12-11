@@ -71,7 +71,8 @@ Exactly one argument, the one the error names. Everything else is byte-identical
 - **Flag:** the new flag name is within edit distance 2 of the old one. Any
   `=value` stays as it was. A flag is never removed or added. `--pre`, the
   `-exec` family, `--output`, `-o` and the other tokens already forbidden stay
-  forbidden.
+  forbidden. For `git branch` the new flag must be on a list of flags that only
+  list branches, narrowed to those that read a name when the command has one.
 - **Path:** RTK searches for existing paths with the same file name, or a name
   within edit distance 2, inside the working directory, with a bounded walk that
   respects `.gitignore` and skips files that a file-read deny rule covers

@@ -107,7 +107,7 @@ X must match exactly one argument: equal to it, or, for a flag, its part before 
 - Produces:
   ```rust
   pub fn is_forbidden(token: &str) -> bool;                       // in safety.rs
-  pub fn valid_flag(old: &str, new: &str) -> bool;
+  pub fn valid_flag(argv: &[String], old: &str, new: &str) -> bool; // argv: the original command
   pub fn path_candidates(cwd: &Path, missing: &str, denied: &dyn Fn(&Path) -> bool) -> Vec<String>;
   ```
 

@@ -8,13 +8,57 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use super::safety::is_forbidden;
+use crate::core::arg_tokenizer::{TokenKind, tokenize};
 use ignore::WalkBuilder;
 use std::path::{Component, Path};
 
-/// Long flags that must not be reached through an abbreviation either: git and
-/// the GNU tools accept `--forc` for `--force`.
-const NO_ABBREVIATION: &[&str] = &[
-    "--copy", "--delete", "--force", "--hard", "--move", "--output", "--pre",
+/// Long flags a repair may not produce, in full or abbreviated: git and the GNU
+/// tools accept `--forc` for `--force`. They write, delete or run a program.
+const REJECTED_LONG: &[&str] = &[
+    "--copy",
+    "--delete",
+    "--ext-diff",
+    "--force",
+    "--hard",
+    "--hostname-bin",
+    "--move",
+    "--output",
+    "--pre",
+];
+
+/// The only flags a repair may give `git branch`. Many of its others write:
+/// `--edit` is read as `--edit-description`, which runs the editor.
+const BRANCH_FLAGS: &[&str] = &[
+    "--abbrev",
+    "--all",
+    "--color",
+    "--column",
+    "--contains",
+    "--format",
+    "--ignore-case",
+    "--list",
+    "--merged",
+    "--no-abbrev",
+    "--no-color",
+    "--no-column",
+    "--no-contains",
+    "--no-merged",
+    "--points-at",
+    "--remotes",
+    "--show-current",
+    "--sort",
+    "--verbose",
+];
+
+/// Those of [`BRANCH_FLAGS`] that read a name given to `git branch`. Beside any
+/// other, the name is that of a branch to create.
+const BRANCH_FLAGS_TAKING_A_NAME: &[&str] = &[
+    "--contains",
+    "--list",
+    "--merged",
+    "--no-contains",
+    "--no-merged",
+    "--points-at",
 ];
 
 /// The single-dash words a repair may produce: `find` predicates that only
@@ -81,8 +125,9 @@ const MAX_DISTANCE: usize = 2;
 /// Shorter file names are too alike for a distance to mean anything.
 const MIN_FUZZY_NAME: usize = 3;
 
-/// Whether `new` is an acceptable respelling of the flag `old`.
-pub fn valid_flag(old: &str, new: &str) -> bool {
+/// Whether `new` is an acceptable respelling of the flag `old` in the command
+/// `argv`.
+pub fn valid_flag(argv: &[String], old: &str, new: &str) -> bool {
     let (Some((dashes, name, value)), Some((new_dashes, new_name, new_value))) =
         (split_flag(old), split_flag(new))
     else {
@@ -92,12 +137,32 @@ pub fn valid_flag(old: &str, new: &str) -> bool {
         return false;
     }
     let flag = &new[..dashes + new_name.len()];
+    let program = argv
+        .first()
+        .and_then(|arg| Path::new(arg).file_name()?.to_str());
     let safe = if dashes == 1 {
-        FIND_PREDICATES.contains(&flag)
+        program == Some("find") && FIND_PREDICATES.contains(&flag)
     } else {
-        !NO_ABBREVIATION.iter().any(|long| long.starts_with(flag))
+        !REJECTED_LONG.iter().any(|long| long.starts_with(flag))
     };
-    safe && (1..=MAX_DISTANCE).contains(&distance(name, new_name))
+    let allowed = match (program, argv.get(1).map(String::as_str)) {
+        (Some("git"), Some("branch")) => valid_branch_flag(&argv[2..], flag),
+        _ => true,
+    };
+    safe && allowed && (1..=MAX_DISTANCE).contains(&distance(name, new_name))
+}
+
+/// Whether `git branch` with the arguments `args` may gain `flag`.
+fn valid_branch_flag(args: &[String], flag: &str) -> bool {
+    let named = tokenize(args)
+        .iter()
+        .any(|token| token.kind == TokenKind::Positional);
+    let flags = if named {
+        BRANCH_FLAGS_TAKING_A_NAME
+    } else {
+        BRANCH_FLAGS
+    };
+    flags.contains(&flag)
 }
 
 /// Dash count, name and `=value` of a flag with a name of two or more
@@ -212,16 +277,25 @@ mod tests {
         dir
     }
 
+    fn argv(cmd: &str) -> Vec<String> {
+        cmd.split_whitespace().map(String::from).collect()
+    }
+
+    /// `valid_flag` for a repair of `old` in the command `cmd`.
+    fn flag_in(cmd: &str, old: &str, new: &str) -> bool {
+        valid_flag(&argv(cmd), old, new)
+    }
+
     fn find(cwd: &Path, missing: &str) -> Vec<String> {
         path_candidates(cwd, missing, &|_| false)
     }
 
     #[test]
     fn accepts_a_near_identical_flag() {
-        assert!(valid_flag("--onelin", "--oneline"));
-        assert!(valid_flag("--stta", "--stat"));
-        assert!(valid_flag("--colr=never", "--color=never"));
-        assert!(valid_flag("-nmae", "-name"));
+        assert!(flag_in("git log --onelin", "--onelin", "--oneline"));
+        assert!(flag_in("git diff --stta", "--stta", "--stat"));
+        assert!(flag_in("ls --colr=never", "--colr=never", "--color=never"));
+        assert!(flag_in("find . -nmae x", "-nmae", "-name"));
     }
 
     #[test]
@@ -245,7 +319,9 @@ mod tests {
             ("--", "--ab"),
             ("", ""),
         ] {
-            assert!(!valid_flag(old, new), "{old:?} -> {new:?}");
+            for cmd in ["git log", "find .", "rg x"] {
+                assert!(!flag_in(cmd, old, new), "{cmd}: {old:?} -> {new:?}");
+            }
         }
     }
 
@@ -264,8 +340,17 @@ mod tests {
             ("--outptu=x", "--outpu=x"),
             ("--mvoe", "--mov"),
             ("--cpy", "--cop"),
+            // These run external programs.
+            ("--ext-dif", "--ext-diff"),
+            ("--ext-dif=x", "--ext-diff=x"),
+            ("--exr-di", "--ext-di"),
+            ("--hostnme-bin", "--hostname-bin"),
+            ("--hostnme-bin=x", "--hostname-bin=x"),
+            ("--hostnme", "--hostname"),
         ] {
-            assert!(!valid_flag(old, new), "{old:?} -> {new:?}");
+            for cmd in ["git log", "find .", "rg x"] {
+                assert!(!flag_in(cmd, old, new), "{cmd}: {old:?} -> {new:?}");
+            }
         }
     }
 
@@ -277,8 +362,65 @@ mod tests {
             ("-vv", "-Mv"),
             ("-rn", "-rf"),
         ] {
-            assert!(!valid_flag(old, new), "{old:?} -> {new:?}");
+            for cmd in ["git log", "find .", "rg x"] {
+                assert!(!flag_in(cmd, old, new), "{cmd}: {old:?} -> {new:?}");
+            }
         }
+    }
+
+    #[test]
+    fn git_branch_only_gains_a_flag_that_lists() {
+        for (old, new) in [
+            ("--lsit", "--edit"),
+            ("--lsit", "--list-"),
+            ("--trak", "--track"),
+            ("--set-upstream-t=x", "--set-upstream-to=x"),
+            ("--unset-upstrea", "--unset-upstream"),
+            ("--create-reflo", "--create-reflog"),
+            ("--quie", "--quiet"),
+        ] {
+            let cmd = format!("git branch {old}");
+            assert!(!flag_in(&cmd, old, new), "{old:?} -> {new:?}");
+        }
+        for (old, new) in [
+            ("--lsit", "--list"),
+            ("--verbos", "--verbose"),
+            ("--srot=refname", "--sort=refname"),
+        ] {
+            let cmd = format!("git branch -a {old}");
+            assert!(flag_in(&cmd, old, new), "{old:?} -> {new:?}");
+        }
+    }
+
+    #[test]
+    fn git_branch_with_a_name_only_gains_a_flag_that_reads_it() {
+        for cmd in [
+            "git branch --verbos newname",
+            "git branch newname --verbos",
+            "git branch --verbos -- newname",
+        ] {
+            assert!(!flag_in(cmd, "--verbos", "--verbose"), "{cmd}");
+        }
+        for (old, new) in [
+            ("--lsit", "--list"),
+            ("--contans", "--contains"),
+            ("--no-contans", "--no-contains"),
+            ("--mreged", "--merged"),
+            ("--no-mreged", "--no-merged"),
+            ("--points-a", "--points-at"),
+        ] {
+            let cmd = format!("git branch {old} abc");
+            assert!(flag_in(&cmd, old, new), "{old:?} -> {new:?}");
+        }
+    }
+
+    #[test]
+    fn only_find_gains_a_single_dash_predicate() {
+        assert!(flag_in("/usr/bin/find . -nmae x", "-nmae", "-name"));
+        for cmd in ["git log -nmae", "git branch -nmae", "grep -nmae x"] {
+            assert!(!flag_in(cmd, "-nmae", "-name"), "{cmd}");
+        }
+        assert!(!valid_flag(&[], "-nmae", "-name"));
     }
 
     #[test]
