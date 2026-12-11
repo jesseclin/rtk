@@ -6,6 +6,7 @@
 // Not called until healing is gated on these rules.
 #![cfg_attr(not(test), allow(dead_code))]
 
+use crate::core::arg_tokenizer::{dashdash_index, tokenize};
 use regex::Regex;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -38,6 +39,8 @@ struct Rule {
     /// or as `bare` when the tool prints a long flag without its `--`.
     pattern: Regex,
 }
+
+const READ_MISSING: &str = r"\Acat: (?<arg>[^\r\n]+): No such file or directory \(os error 2\)";
 
 static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     use ErrorKind::{MissingPath, UnknownFlag};
@@ -104,6 +107,10 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             MissingPath,
             r"\A(?:\S*/)?tail: cannot open '(?<arg>[^\r\n]+)' for reading: No such file or directory",
         ),
+        // `head` and `tail` run as `rtk read`, which reports a missing file this
+        // way; the forms above are what their unrewritten options print.
+        rule("head-path", "head", &[1], MissingPath, READ_MISSING),
+        rule("head-path", "tail", &[1], MissingPath, READ_MISSING),
         rule(
             "find-flag",
             "find",
@@ -129,7 +136,18 @@ static CARGO_TIP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*tip: a similar argument exists: '([^'\r\n]+)'").unwrap());
 
 /// Name the invocation error behind a failed run of `argv`, if there is one.
-pub fn detect(argv: &[String], exit_code: i32, stderr: &str) -> Option<InvocationError> {
+///
+/// A run that wrote anything to stdout returned real data, so it is never one,
+/// even when the tool also complained about an argument.
+pub fn detect(
+    argv: &[String],
+    exit_code: i32,
+    stdout: &[u8],
+    stderr: &str,
+) -> Option<InvocationError> {
+    if !stdout.iter().all(u8::is_ascii_whitespace) {
+        return None;
+    }
     let program = Path::new(argv.first()?).file_name()?.to_str()?;
 
     RULES
@@ -167,13 +185,26 @@ pub fn detect(argv: &[String], exit_code: i32, stderr: &str) -> Option<Invocatio
 }
 
 /// Index of the one argument from `first` on that the tool named; `None` when no
-/// argument or several do. A flag is also named without its `=value`.
+/// argument or several do. A flag is also named without its `=value`, and is
+/// looked for only before `--`.
 fn only_argument(argv: &[String], first: usize, target: &str, kind: ErrorKind) -> Option<usize> {
-    let mut named = argv.iter().enumerate().skip(first).filter(|(_, arg)| {
-        arg.as_str() == target
-            || (kind == ErrorKind::UnknownFlag
-                && arg.split_once('=').is_some_and(|(flag, _)| flag == target))
-    });
+    let end = match kind {
+        ErrorKind::UnknownFlag => {
+            let tokens = tokenize(argv);
+            dashdash_index(&tokens).map_or(argv.len(), |i| tokens[i].source_index)
+        }
+        ErrorKind::MissingPath => argv.len(),
+    };
+    let mut named = argv
+        .iter()
+        .enumerate()
+        .take(end)
+        .skip(first)
+        .filter(|(_, arg)| {
+            arg.as_str() == target
+                || (kind == ErrorKind::UnknownFlag
+                    && arg.split_once('=').is_some_and(|(flag, _)| flag == target))
+        });
     let (index, _) = named.next()?;
     named.next().is_none().then_some(index)
 }
@@ -193,6 +224,10 @@ mod tests {
     const HEAD: &str = include_str!("../../../../tests/fixtures/heal/head_path.txt");
     const TAIL: &str = include_str!("../../../../tests/fixtures/heal/tail_path.txt");
     const FIND: &str = include_str!("../../../../tests/fixtures/heal/find_flag.txt");
+    // What `rtk rewrite` makes of cat, head and tail: `rtk read`.
+    const CAT_READ: &str = include_str!("../../../../tests/fixtures/heal/cat_path_read.txt");
+    const HEAD_READ: &str = include_str!("../../../../tests/fixtures/heal/head_path_read.txt");
+    const TAIL_READ: &str = include_str!("../../../../tests/fixtures/heal/tail_path_read.txt");
     const CARGO_TEST: &str = include_str!("../../../../tests/fixtures/heal/cargo_test_flag.txt");
     const CARGO: &str = include_str!("../../../../tests/fixtures/heal/cargo_check_flag.txt");
 
@@ -207,14 +242,15 @@ mod tests {
         rule: &str,
         kind: ErrorKind,
         arg_index: usize,
-    ) {
-        let found = detect(&argv(cmd), exit_code, stderr).expect("rule matches");
+    ) -> InvocationError {
+        let found = detect(&argv(cmd), exit_code, b"", stderr).expect("rule matches");
         assert_eq!(
             (found.rule, found.kind, found.arg_index),
             (rule, kind, arg_index),
             "{cmd}"
         );
         assert_eq!(Some(found.tool), cmd.split_whitespace().next());
+        found
     }
 
     #[test]
@@ -258,13 +294,19 @@ mod tests {
 
     #[test]
     fn matches_cat_path() {
-        assert_matches("cat srcc", 1, CAT, "cat-path", ErrorKind::MissingPath, 1);
+        use ErrorKind::MissingPath;
+        assert_matches("cat srcc", 1, CAT, "cat-path", MissingPath, 1);
+        assert_matches("cat srcc", 1, CAT_READ, "cat-path", MissingPath, 1);
     }
 
     #[test]
     fn matches_head_path() {
-        assert_matches("head srcc", 1, HEAD, "head-path", ErrorKind::MissingPath, 1);
-        assert_matches("tail srcc", 1, TAIL, "head-path", ErrorKind::MissingPath, 1);
+        use ErrorKind::MissingPath;
+        assert_matches("head srcc", 1, HEAD, "head-path", MissingPath, 1);
+        assert_matches("tail srcc", 1, TAIL, "head-path", MissingPath, 1);
+        assert_matches("head srcc", 1, HEAD_READ, "head-path", MissingPath, 1);
+        assert_matches("head -n 5 srcc", 1, HEAD_READ, "head-path", MissingPath, 3);
+        assert_matches("tail -5 srcc", 1, TAIL_READ, "head-path", MissingPath, 2);
     }
 
     #[test]
@@ -276,44 +318,73 @@ mod tests {
     #[test]
     fn matches_cargo_flag() {
         use ErrorKind::UnknownFlag;
-        let cmd = "cargo test --al-targets";
-        assert_matches(cmd, 1, CARGO_TEST, "cargo-flag", UnknownFlag, 2);
-        let found = detect(&argv("cargo check --al-targets"), 1, CARGO).expect("rule matches");
-        assert_eq!((found.rule, found.arg_index), ("cargo-flag", 2));
-        assert_eq!(found.suggestion.as_deref(), Some("--all-targets"));
+        for (cmd, stderr) in [
+            ("cargo test --al-targets", CARGO_TEST),
+            ("cargo check --al-targets", CARGO),
+        ] {
+            let found = assert_matches(cmd, 1, stderr, "cargo-flag", UnknownFlag, 2);
+            assert_eq!(found.suggestion.as_deref(), Some("--all-targets"), "{cmd}");
+        }
     }
 
     #[test]
     fn allows_a_path_before_the_tool_name_in_argv() {
-        let found = detect(&argv("/usr/bin/ls srcc"), 2, LS).expect("rule matches");
+        let found = detect(&argv("/usr/bin/ls srcc"), 2, b"", LS).expect("rule matches");
         assert_eq!(found.tool, "ls");
     }
 
     #[test]
     fn unknown_flag_matches_the_part_before_equals() {
         let stderr = "grep: unrecognized option '--colr'\n";
-        let found = detect(&argv("grep --colr=auto foo"), 2, stderr).expect("rule matches");
+        let found = detect(&argv("grep --colr=auto foo"), 2, b"", stderr).expect("rule matches");
         assert_eq!(found.arg_index, 1);
     }
 
     #[test]
     fn rejects_what_is_not_an_invocation_error() {
         let panic = "thread 'x' panicked: No such file or directory";
-        assert!(detect(&argv("cargo test"), 101, panic).is_none());
+        assert!(detect(&argv("cargo test"), 101, b"", panic).is_none());
         // Two arguments name the missing file: which one is wrong is unknown.
         let ambiguous = "grep: srcc: No such file or directory\n";
-        assert!(detect(&argv("grep srcc srcc"), 2, ambiguous).is_none());
+        assert!(detect(&argv("grep srcc srcc"), 2, b"", ambiguous).is_none());
         let other = "ls: cannot access 'other': No such file or directory\n";
-        assert!(detect(&argv("ls src"), 2, other).is_none());
+        assert!(detect(&argv("ls src"), 2, b"", other).is_none());
         let wrong_exit = "cat: a: No such file or directory\n";
-        assert!(detect(&argv("cat a"), 2, wrong_exit).is_none());
+        assert!(detect(&argv("cat a"), 2, b"", wrong_exit).is_none());
         // The error must open stderr, and come from the tool that was run.
         let later = format!("warning: x\n{CAT}");
-        assert!(detect(&argv("cat srcc"), 1, &later).is_none());
-        assert!(detect(&argv("head srcc"), 1, TAIL).is_none());
-        assert!(detect(&argv("git push --onelin"), 128, GIT_LOG).is_none());
-        assert!(detect(&argv("cargo build --al-targets"), 1, CARGO).is_none());
-        assert!(detect(&[], 1, CAT).is_none());
+        assert!(detect(&argv("cat srcc"), 1, b"", &later).is_none());
+        assert!(detect(&argv("head srcc"), 1, b"", TAIL).is_none());
+        assert!(detect(&argv("git push --onelin"), 128, b"", GIT_LOG).is_none());
+        assert!(detect(&argv("cargo build --al-targets"), 1, b"", CARGO).is_none());
+        assert!(detect(&[], 1, b"", CAT).is_none());
+    }
+
+    #[test]
+    fn a_command_that_wrote_to_stdout_is_never_an_invocation_error() {
+        let cases: [(&str, i32, &[u8], &str); 3] = [
+            ("grep -rn foo src srcc", 2, b"src/a.txt:1:foo\n", GREP_PATH),
+            ("ls src srcc", 2, b"src:\na.txt\n", LS),
+            ("cat src/a.txt srcc", 1, b"foo\n", CAT_READ),
+        ];
+        for (cmd, exit_code, stdout, stderr) in cases {
+            let argv = argv(cmd);
+            assert!(detect(&argv, exit_code, b" \n", stderr).is_some(), "{cmd}");
+            assert!(detect(&argv, exit_code, stdout, stderr).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn unknown_flag_search_stops_at_double_dash() {
+        let beyond = argv("cargo check -- --al-targets");
+        assert!(detect(&beyond, 1, b"", CARGO).is_none());
+        let both = argv("cargo check --al-targets -- --al-targets");
+        let found = detect(&both, 1, b"", CARGO).expect("rule matches");
+        assert_eq!(found.arg_index, 2);
+        // A path after `--` is still a path.
+        let path = argv("cat -- srcc");
+        let found = detect(&path, 1, b"", CAT).expect("rule matches");
+        assert_eq!(found.arg_index, 2);
     }
 
     #[test]

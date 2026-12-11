@@ -46,6 +46,7 @@ never reaches the agent's context. A command that ran and reported a real proble
 
 A rule is: tool, exit code, an anchored message pattern, and a way to find the
 offending argument. All must match, and the argument must appear in the command.
+A command that wrote anything to stdout is never an invocation error.
 
 | Tool | Exit | Error | Kind |
 |---|---|---|---|

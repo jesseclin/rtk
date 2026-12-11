@@ -60,7 +60,8 @@
       pub arg_index: usize,            // index into argv
       pub suggestion: Option<String>,  // the tool's own "similar argument"
   }
-  pub fn detect(argv: &[String], exit_code: i32, stderr: &str) -> Option<InvocationError>;
+  pub fn detect(argv: &[String], exit_code: i32, stdout: &[u8], stderr: &str) -> Option<InvocationError>;
+  // None unless stdout is empty or only ASCII whitespace.
   ```
 
 Rules. Every pattern matches from the start of stderr; a program path such as `/usr/bin/` before the tool name is allowed.
