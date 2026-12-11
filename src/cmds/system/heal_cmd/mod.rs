@@ -11,6 +11,7 @@ pub mod policy;
 pub mod rules;
 pub mod safety;
 
+use crate::cmds::system::search;
 use crate::core::config::{self, Config, ResolvedHealConfig};
 use crate::core::shell::{
     Launch, command_from_args, display_command, program_name, quote_word, spawn_failure,
@@ -187,12 +188,13 @@ fn propose(
             Vec::new()
         }
         ErrorKind::MissingPath => {
-            // `read_denied` sees a path and its parents, not what a search
-            // reads below a directory.
-            let searches_below =
-                matches!(error.tool, "grep" | "rg") && policy::has_read_rules(host);
-            let denied =
-                |path: &Path| policy::read_denied(path, host) || (searches_below && path.is_dir());
+            // `read_denied` sees a path and its parents, not what a search or
+            // a listing reads below a directory.
+            let offer_directories =
+                reads_directories(error.tool, &command[1..]) && !policy::has_read_rules(host);
+            let denied = |path: &Path| {
+                policy::read_denied(path, host) || (!offer_directories && path.is_dir())
+            };
             let candidates = fix::path_candidates(&cwd, bad, &denied);
             // Nothing the model may pick: no request, and the record stays
             // `rejected` with no source, since no fix was ever proposed.
@@ -229,6 +231,15 @@ fn propose(
         ErrorKind::MissingPath => candidates.contains(&replacement),
     };
     valid.then_some(replacement)
+}
+
+/// Whether `tool`, given `args`, reads a directory named as an operand.
+fn reads_directories(tool: &str, args: &[String]) -> bool {
+    match tool {
+        "grep" => search::grep_reads_directories(args),
+        "rg" | "ls" | "find" => true,
+        _ => false,
+    }
 }
 
 /// Run `argv` the way RTK runs it with heal off: through its filter when
@@ -419,6 +430,9 @@ mod tests {
     const CARGO_TEST: &str = include_str!("../../../../tests/fixtures/heal/cargo_test_flag.txt");
     const LS: &str = include_str!("../../../../tests/fixtures/heal/ls_path.txt");
     const GREP_PATH: &str = include_str!("../../../../tests/fixtures/heal/grep_path.txt");
+    const CAT_READ: &str = include_str!("../../../../tests/fixtures/heal/cat_path_read.txt");
+    const HEAD_READ: &str = include_str!("../../../../tests/fixtures/heal/head_path_read.txt");
+    const TAIL: &str = include_str!("../../../../tests/fixtures/heal/tail_path.txt");
     const CAT_QUOTED: &str = include_str!("../../../../tests/fixtures/heal/cat_path_quoted.txt");
 
     fn argv(cmd: &str) -> Vec<String> {
@@ -778,6 +792,126 @@ mod tests {
             assert_eq!(outcome_of(&outcome), "fixed");
             assert_eq!(calls[1], argv("grep -rn foo src"));
         });
+    }
+
+    fn grep_missing(command: &str) -> (Vec<String>, Ran) {
+        (argv(command), ran(b"", GREP_PATH, 2))
+    }
+
+    fn assert_nothing_offered(outcome: &HealOutcome, calls: &[Vec<String>], context: &str) {
+        let record = outcome.record.as_ref().expect("a record");
+        assert_eq!(
+            (record.outcome, record.source),
+            ("rejected", None),
+            "{context}"
+        );
+        assert_eq!(calls.len(), 1, "{context}");
+    }
+
+    const LS_SECRTE: &str = "ls: cannot access 'secrte': No such file or directory\n";
+
+    #[test]
+    fn ls_is_not_pointed_at_a_directory_whose_contents_are_denied() {
+        for rule in ["secret/**", "./secret/**", "secret/*", "**/secret/**"] {
+            for host in [Host::Claude, Host::Antigravity] {
+                in_project(|project| {
+                    fs::create_dir(project.join("secret")).expect("mkdir");
+                    fs::write(project.join("secret/key"), "k").expect("write");
+                    if host == Host::Claude {
+                        claude_rules(project, &format!(r#"{{"deny":["Read({rule})"]}}"#));
+                    } else {
+                        let dir = project
+                            .with_file_name("home")
+                            .join(".gemini/antigravity-cli");
+                        fs::create_dir_all(&dir).expect("mkdir");
+                        fs::write(
+                            dir.join("settings.json"),
+                            format!(r#"{{"permissions":{{"deny":["read_file({rule})"]}}}}"#),
+                        )
+                        .expect("write");
+                    }
+                    let calls = RefCell::new(Vec::new());
+                    let run = |argv: &[String]| {
+                        calls.borrow_mut().push(argv.to_vec());
+                        Ok(ran(b"", LS_SECRTE, 2))
+                    };
+                    let outcome =
+                        execute(&argv("ls secrte"), &unreachable(), host, &run).expect("execute");
+                    assert_nothing_offered(&outcome, &calls.borrow(), &format!("{host:?} {rule}"));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_that_cannot_read_a_directory_is_not_offered_one() {
+        for (command, run) in [
+            (argv("cat srcc"), ran(b"", CAT_READ, 1)),
+            (argv("head srcc"), ran(b"", HEAD_READ, 1)),
+            (argv("tail srcc"), ran(b"", TAIL, 1)),
+            grep_missing("grep -c main srcc"),
+            grep_missing("grep -n main srcc"),
+            grep_missing("grep -e -r srcc"),
+            grep_missing("grep -r -d skip main srcc"),
+            grep_missing("grep main -- srcc -r"),
+        ] {
+            in_project(|project| {
+                fs::create_dir(project.join("src")).expect("mkdir");
+                let (outcome, calls) = heal_with(&unreachable(), &command, vec![run.clone()]);
+                assert_nothing_offered(&outcome, &calls, &display_command(&command));
+            });
+        }
+    }
+
+    #[test]
+    fn a_command_that_cannot_read_a_directory_is_still_offered_a_file() {
+        in_project(|project| {
+            fs::create_dir(project.join("src")).expect("mkdir");
+            fs::write(project.join("src.c"), "main\n").expect("write");
+            let (command, first) = grep_missing("grep -c main srcc");
+            let (outcome, calls) = heal_by_model(
+                "<replacement>src.c</replacement>",
+                &command,
+                vec![first, ran(b"1\n", "", 0)],
+            );
+            assert_eq!(outcome_of(&outcome), "fixed");
+            assert_eq!(calls[1], argv("grep -c main src.c"));
+        });
+    }
+
+    #[test]
+    fn recursive_grep_is_offered_a_directory() {
+        for flags in [
+            "-r",
+            "-R",
+            "--recursive",
+            "--dereference-recursive",
+            "-rn",
+            "-nR",
+            "-d recurse",
+        ] {
+            in_project(|project| {
+                fs::create_dir(project.join("src")).expect("mkdir");
+                let (command, first) = grep_missing(&format!("grep {flags} main srcc"));
+                let (outcome, calls) = heal_by_model(
+                    "<replacement>src</replacement>",
+                    &command,
+                    vec![first, ran(b"src/a:main\n", "", 0)],
+                );
+                assert_eq!(outcome_of(&outcome), "fixed", "{flags}");
+                assert_eq!(calls[1], argv(&format!("grep {flags} main src")));
+            });
+        }
+    }
+
+    #[test]
+    fn which_commands_read_a_directory() {
+        for tool in ["rg", "ls", "find"] {
+            assert!(reads_directories(tool, &[]), "{tool}");
+        }
+        for tool in ["cat", "head", "tail", "grep"] {
+            assert!(!reads_directories(tool, &argv("-n x")), "{tool}");
+        }
     }
 
     #[test]

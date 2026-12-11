@@ -1450,9 +1450,11 @@ Key points:
   `codex execpolicy` over the `rules/*.rules` files, Antigravity CLI's from
   `~/.gemini/antigravity-cli/settings.json`.
 - **Only a fixed set of commands is wrapped:** simple argv (no pipes, `&&`,
-  redirects or substitutions) of `git status/diff/log/show`, `git branch` when it
-  only lists, `grep`, `rg`, `ls`, `cat`, `head`, `tail`, `find`, `cargo check` and
-  `cargo test`, without a flag that writes, deletes or runs something.
+  redirects or substitutions) of `git status/diff/log/show/branch`, `grep`, `rg`,
+  `ls`, `cat`, `head`, `tail`, `find`, `cargo check` and `cargo test`, without a
+  flag that writes, deletes or runs something. For `git branch` that means no flag
+  that deletes, moves, copies, forces or configures a branch: `git branch newname`
+  is wrapped, and creates the branch as it does with heal off.
   `exclude_commands` applies, and `git` is not wrapped in a Claude Code worktree.
 - **The sandbox may stop it.** Codex and Antigravity can run commands without
   network access, and `rtk heal` runs inside that sandbox. If it cannot reach

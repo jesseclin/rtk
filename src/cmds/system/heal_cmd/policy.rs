@@ -4,9 +4,9 @@
 //! This is a security gate: whatever cannot be read or understood blocks.
 
 use crate::core::shell::display_command;
-use crate::core::stream::exec_capture_unguarded;
+use crate::core::stream::RAW_CAP;
 use crate::core::user_dirs;
-use crate::core::utils::{from_json_str, resolved_command};
+use crate::core::utils::{decode_process_output, from_json_str, resolved_command};
 use crate::hooks::permissions::{
     Host, PermissionVerdict, check_command_for, claude_has_bare_bash, glob_anchor,
     load_claude_read_denies,
@@ -15,9 +15,12 @@ use ignore::gitignore::GitignoreBuilder;
 use regex::Regex;
 use serde_json::Value;
 use std::ffi::OsString;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const ANTIGRAVITY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
 
@@ -104,8 +107,58 @@ fn codex_denies(argv: &[String]) -> bool {
     if files.is_empty() {
         return false;
     }
-    exec_capture_unguarded(&mut codex_check_command(&files, argv))
-        .map_or(true, |out| codex_blocks(out.success(), &out.stdout))
+    codex_check_blocks(&mut codex_check_command(&files, argv), CODEX_TIMEOUT)
+}
+
+/// How long `codex` may take: the check runs inside the PreToolUse hook.
+const CODEX_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether the rule check `cmd` says no, or gives no answer within `timeout`.
+fn codex_check_blocks(cmd: &mut Command, timeout: Duration) -> bool {
+    answer_within(cmd, timeout).is_none_or(|(success, stdout)| codex_blocks(success, &stdout))
+}
+
+/// Whether `cmd` succeeded, and its stdout. `None` when it cannot be run or has
+/// not finished within `timeout`, in which case it is killed.
+fn answer_within(cmd: &mut Command, timeout: Duration) -> Option<(bool, String)> {
+    let deadline = Instant::now() + timeout;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pipe = child.stdout.take();
+    let (send, receive) = mpsc::channel();
+    // Drained while the child runs, so a long answer cannot stall it. Never
+    // joined: a process the child started may hold the pipe open.
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if pipe.is_some_and(|p| p.take(RAW_CAP as u64).read_to_end(&mut bytes).is_ok()) {
+            let _ = send.send(bytes);
+        }
+    });
+    let answer = receive.recv_timeout(timeout).ok().and_then(|stdout| {
+        let success = success_by(&mut child, deadline)?;
+        Some((success, decode_process_output(&stdout)))
+    });
+    if answer.is_none() {
+        // Either fails only if the child is already gone.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    answer
+}
+
+/// Whether `child` succeeded, or `None` if it is still running at `deadline`.
+fn success_by(child: &mut Child, deadline: Instant) -> Option<bool> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.success()),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
+            _ => return None,
+        }
+    }
 }
 
 /// `$CODEX_HOME`, or `~/.codex`. `None` when neither can be told.
@@ -454,6 +507,76 @@ mod tests {
         assert!(codex_blocks(true, "{}"));
         assert!(codex_blocks(false, r#"{"matchedRules":[]}"#));
         assert!(codex_blocks(true, r#"{"matchedRules":[],"decision":7}"#));
+    }
+
+    /// Stands in for `codex`: a shell running `script`.
+    #[cfg(unix)]
+    fn fake_codex(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_codex_check_that_answers_in_time_is_read() {
+        let within = Duration::from_secs(20);
+        let silent = r#"echo '{"matchedRules":[]}'"#;
+        assert!(!codex_check_blocks(&mut fake_codex(silent), within));
+        let failing = r#"echo '{"matchedRules":[]}'; exit 1"#;
+        assert!(codex_check_blocks(&mut fake_codex(failing), within));
+        let mut missing = Command::new("/nonexistent/rtk-fake-codex");
+        assert!(codex_check_blocks(&mut missing, within));
+    }
+
+    /// More than a pipe holds, on both streams.
+    #[cfg(unix)]
+    #[test]
+    fn test_codex_check_with_a_long_answer_does_not_stall() {
+        let long = r#"echo '{"matchedRules":[]}'; head -c 300000 /dev/zero | tr '\0' ' '
+            head -c 300000 /dev/zero >&2"#;
+        assert!(!codex_check_blocks(
+            &mut fake_codex(long),
+            Duration::from_secs(20)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_codex_check_that_is_too_slow_is_killed_and_blocks() {
+        let tmp = test_isolation::tempdir();
+        let pid_file = tmp.path().join("pid");
+        // It has answered "allowed" already: the answer must not count.
+        let slow = r#"echo $$ > "$0"; echo '{"matchedRules":[]}'; exec sleep 6"#;
+        let mut cmd = fake_codex(slow);
+        cmd.arg(&pid_file);
+        let started = Instant::now();
+        assert!(codex_check_blocks(&mut cmd, Duration::from_millis(500)));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        // Killed and reaped.
+        #[cfg(target_os = "linux")]
+        {
+            let pid = std::fs::read_to_string(&pid_file).expect("pid");
+            assert!(!Path::new("/proc").join(pid.trim()).exists());
+        }
+    }
+
+    /// A process `codex` started may keep its output open, or `codex` may close
+    /// its output and stay.
+    #[cfg(unix)]
+    #[test]
+    fn test_codex_check_is_bounded_however_it_hangs() {
+        for script in [
+            r#"echo '{"matchedRules":[]}'; sleep 3 & exit 0"#,
+            r#"echo '{"matchedRules":[]}'; exec >&-; exec sleep 6"#,
+        ] {
+            let started = Instant::now();
+            assert!(
+                codex_check_blocks(&mut fake_codex(script), Duration::from_millis(500)),
+                "{script}"
+            );
+            assert!(started.elapsed() < Duration::from_millis(2500), "{script}");
+        }
     }
 
     #[test]
