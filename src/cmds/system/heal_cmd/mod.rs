@@ -23,9 +23,10 @@ use anyhow::{Context, Result};
 use client::ModelReply;
 use rules::{ErrorKind, InvocationError};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::Instant;
 
 /// The agent hosts `rtk heal` checks permission rules for.
@@ -193,6 +194,8 @@ fn propose(
             let denied =
                 |path: &Path| policy::read_denied(path, host) || (searches_below && path.is_dir());
             let candidates = fix::path_candidates(&cwd, bad, &denied);
+            // Nothing the model may pick: no request, and the record stays
+            // `rejected` with no source, since no fix was ever proposed.
             if candidates.is_empty() {
                 return None;
             }
@@ -229,36 +232,107 @@ fn propose(
 }
 
 /// Run `argv` the way RTK runs it with heal off: through its filter when
-/// `rtk rewrite` has one, else as it is.
-fn run_filtered(argv: &[String]) -> Result<Ran> {
+/// `rtk rewrite` has one, else as it is. With `inherit_stdin`, the command reads
+/// rtk's own stdin, as it would unwrapped.
+fn run_filtered(argv: &[String], inherit_stdin: bool) -> Result<Ran> {
+    let stdin = || {
+        if inherit_stdin {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        }
+    };
     let Some(args) = filtered_argv(argv) else {
-        return run_raw(argv);
+        return run_raw(argv, stdin());
     };
     let exe = std::env::current_exe().context("Failed to locate the rtk executable")?;
     let output = Command::new(exe)
         .args(&args)
+        .stdin(stdin())
         .output()
         .context("Failed to run the filtered command")?;
     Ok(ran_from(output))
 }
 
-/// The arguments for `rtk` that run `argv` through its filter. `None` when
-/// there is no filter, or when an argument would have to be quoted to pass
-/// through the rewrite as a string: running it raw cannot change it.
+/// Stands in for one argument while the command passes through the rewrite as
+/// a string.
+const PLACEHOLDER: &str = "RTKHEALARG";
+
+/// The arguments for `rtk` that run `argv` through its filter, or `None` to
+/// run it raw: when there is no filter, or when the arguments could not be
+/// carried through the rewrite unchanged.
+///
+/// The rewrite works on a command string, and the argv must not be rebuilt by
+/// splitting one. Each argument that needs quoting is replaced by a plain
+/// placeholder, the placeholder command is rewritten and split, and the
+/// placeholders are mapped back to the original arguments. That is accepted
+/// only if each placeholder comes back exactly once, and rewriting the real
+/// command gives the same string with every placeholder quoted back in: a
+/// rewrite that reads an argument's content (`head -n 5 'a b'`) runs raw.
 fn filtered_argv(argv: &[String]) -> Option<Vec<String>> {
     let plain = |word: &str| matches!(quote_word(word), Cow::Borrowed(_));
-    if argv.is_empty() || !argv.iter().all(|arg| plain(arg)) {
+    let (program, _) = argv.split_first()?;
+    if !plain(program) {
         return None;
     }
-    let (excluded, prefixes) = config::hook_rewrite_params();
-    let rewritten = rewrite_command(&display_command(argv), &excluded, &prefixes)?;
-    let words: Vec<&str> = rewritten.split(' ').collect();
-    match words.as_slice() {
-        ["rtk", subcommand, ..] if *subcommand != "heal" && words.iter().all(|w| plain(w)) => {
-            Some(words[1..].iter().map(|w| w.to_string()).collect())
-        }
-        _ => None,
+    // A stem no argument contains, so no placeholder can be taken for one.
+    let mut stem = PLACEHOLDER.to_string();
+    while argv.iter().any(|arg| arg.contains(&stem)) {
+        stem.push('X');
     }
+    // `Z` ends each placeholder, so none is a prefix of another.
+    let standins: Vec<Option<String>> = argv
+        .iter()
+        .enumerate()
+        .map(|(i, arg)| (!plain(arg)).then(|| format!("{stem}{i}Z")))
+        .collect();
+    let placeheld: Vec<&str> = argv
+        .iter()
+        .zip(&standins)
+        .map(|(arg, standin)| standin.as_deref().unwrap_or(arg))
+        .collect();
+
+    let (excluded, prefixes) = config::hook_rewrite_params();
+    let rewritten = rewrite_command(&display_command(&placeheld), &excluded, &prefixes)?;
+    let words: Vec<&str> = rewritten.split(' ').collect();
+    let ["rtk", subcommand, ..] = words.as_slice() else {
+        return None;
+    };
+    if *subcommand == "heal" || !words.iter().all(|w| plain(w)) {
+        return None;
+    }
+    let original_of = |word: &str| {
+        standins
+            .iter()
+            .position(|standin| standin.as_deref() == Some(word))
+            .map(|i| &argv[i])
+    };
+    for standin in standins.iter().flatten() {
+        if words.iter().filter(|w| **w == standin).count() != 1 {
+            return None;
+        }
+    }
+    if words
+        .iter()
+        .any(|w| w.contains(&stem) && original_of(w).is_none())
+    {
+        return None;
+    }
+
+    let expected = words
+        .iter()
+        .map(|w| original_of(w).map_or(Cow::Borrowed(*w), |arg| quote_word(arg)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if rewrite_command(&display_command(argv), &excluded, &prefixes)? != expected {
+        return None;
+    }
+    Some(
+        words[1..]
+            .iter()
+            .map(|w| original_of(w).map_or_else(|| w.to_string(), String::clone))
+            .collect(),
+    )
 }
 
 fn ran_from(output: Output) -> Ran {
@@ -270,7 +344,7 @@ fn ran_from(output: Output) -> Ran {
     }
 }
 
-fn run_raw(command: &[String]) -> Result<Ran> {
+fn run_raw(command: &[String], stdin: Stdio) -> Result<Ran> {
     let unrunnable = |message: String, code| Ran {
         stdout: Vec::new(),
         stderr: message.into_bytes(),
@@ -278,7 +352,11 @@ fn run_raw(command: &[String]) -> Result<Ran> {
         signalled: false,
     };
     match command_from_args(command, None).context("Failed to prepare command")? {
-        Launch::Ready(mut cmd) => match cmd.output().context("Failed to execute command") {
+        Launch::Ready(mut cmd) => match cmd
+            .stdin(stdin)
+            .output()
+            .context("Failed to execute command")
+        {
             Ok(output) => Ok(ran_from(output)),
             Err(error) => match spawn_failure(program_name(command, None), &error) {
                 Some(outcome) => Ok(unrunnable(outcome.message, outcome.code)),
@@ -308,7 +386,10 @@ pub fn run(
         timeout_ms: timeout_ms.unwrap_or(base_cfg.timeout_ms),
     };
 
-    let outcome = execute(command, &cfg, host, &run_filtered)?;
+    // Only the command as written reads stdin; a repair runs without it.
+    let first = Cell::new(true);
+    let run_once = |argv: &[String]| run_filtered(argv, first.replace(false));
+    let outcome = execute(command, &cfg, host, &run_once)?;
     let _ = io::stdout().write_all(&outcome.stdout);
     let _ = io::stderr().write_all(&outcome.stderr);
 
@@ -327,6 +408,7 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::core::http::test_server::serve_once;
+    use crate::core::shell::display_args;
     use crate::core::test_isolation;
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -729,21 +811,50 @@ mod tests {
         });
     }
 
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|w| w.to_string()).collect()
+    }
+
+    /// What `rtk rewrite` makes of `command` with heal off.
+    fn heal_off(command: &[String]) -> Option<String> {
+        let (excluded, prefixes) = config::hook_rewrite_params();
+        rewrite_command(&display_command(command), &excluded, &prefixes)
+    }
+
     #[test]
-    fn filtered_argv_keeps_every_argument_or_runs_raw() {
-        let rtk = filtered_argv(&argv("git log --oneline -3")).expect("rtk git");
-        assert_eq!(rtk, argv("git log --oneline -3"));
-        // Quoting would have to survive a round trip through a string.
+    fn filtered_argv_keeps_every_argument() {
         for command in [
-            vec!["cat".to_string(), "my file.txt".to_string()],
-            vec!["grep".to_string(), "a*".to_string(), "src".to_string()],
-            vec!["grep".to_string(), "$HOME".to_string(), "src".to_string()],
-            vec!["grep".to_string(), "it's".to_string(), "src".to_string()],
-            vec!["ls".to_string(), String::new()],
+            argv("git log --oneline -3"),
+            words(&["grep", "-rn", "fn main", "src"]),
+            words(&["find", ".", "-name", "*.rs"]),
+            words(&["git", "log", "--format=%h %s"]),
+            words(&["cat", "my file.txt"]),
+            words(&["grep", "it's", "src"]),
+            words(&["grep", "$HOME", "src"]),
+            // An argument that looks like a placeholder is not taken for one.
+            words(&["grep", "RTKHEALARG2Z", "a b"]),
         ] {
-            assert_eq!(filtered_argv(&command), None, "{command:?}");
+            let args = filtered_argv(&command).unwrap_or_else(|| panic!("{command:?}"));
+            // The same filter heal off would run, with the same arguments.
+            let shown = format!("rtk {}", display_args(&args));
+            assert_eq!(Some(shown), heal_off(&command), "{command:?}");
+            for arg in &command[1..] {
+                assert!(args.contains(arg), "{command:?} lost {arg:?}");
+            }
         }
-        // No filter for it.
+        assert_eq!(
+            filtered_argv(&words(&["cat", "my file.txt"])),
+            Some(words(&["read", "my file.txt"]))
+        );
+    }
+
+    #[test]
+    fn filtered_argv_runs_raw_when_the_rewrite_reads_an_argument() {
+        // Heal off has no filter for it, a placeholder would get one.
+        let head = words(&["head", "-n", "5", "a b"]);
+        assert_eq!(heal_off(&head), None);
+        assert_eq!(filtered_argv(&head), None);
+        // No filter at all.
         assert_eq!(filtered_argv(&argv("zq-no-such-tool a")), None);
         assert_eq!(filtered_argv(&[]), None);
     }
