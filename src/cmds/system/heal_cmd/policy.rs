@@ -8,11 +8,13 @@ use crate::core::stream::exec_capture_unguarded;
 use crate::core::user_dirs;
 use crate::core::utils::{from_json_str, resolved_command};
 use crate::hooks::permissions::{
-    Host, PermissionVerdict, check_command_for, glob_anchor, load_claude_read_denies,
+    Host, PermissionVerdict, check_command_for, claude_has_bare_bash, glob_anchor,
+    load_claude_read_denies,
 };
 use ignore::gitignore::GitignoreBuilder;
 use regex::Regex;
 use serde_json::Value;
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -37,6 +39,10 @@ pub fn blocked(argv: &[String], host: Host) -> bool {
 }
 
 /// Whether `host`'s rules would deny reading `path` or ask about it.
+///
+/// Covers only `path` and its parents, not what is inside it. A caller offering
+/// a directory to a command that reads the contents under it (`grep`, `rg`)
+/// must also treat it as denied when [`has_read_rules`] is true.
 pub fn read_denied(path: &Path, host: Host) -> bool {
     let Ok(cwd) = user_dirs::current_dir() else {
         return true;
@@ -56,7 +62,25 @@ pub fn read_denied(path: &Path, host: Host) -> bool {
     }
 }
 
+/// Whether `host` has any rule against reading, or settings that cannot be read.
+pub fn has_read_rules(host: Host) -> bool {
+    match host {
+        Host::Claude => load_claude_read_denies().is_none_or(|patterns| !patterns.is_empty()),
+        Host::Codex => false,
+        Host::Antigravity => match antigravity_settings() {
+            Ok(Some(settings)) => antigravity_entries(&settings)
+                .is_none_or(|entries| entries.iter().any(|e| e.starts_with("read_file"))),
+            Ok(None) => false,
+            Err(()) => true,
+        },
+        _ => true,
+    }
+}
+
 fn claude_blocks(argv: &[String]) -> bool {
+    if claude_has_bare_bash() {
+        return true;
+    }
     // Also unquoted: a rule written without quotes must not be dodged by an
     // argument that needs them.
     [display_command(argv), argv.join(" ")].iter().any(|cmd| {
@@ -71,11 +95,10 @@ fn codex_denies(argv: &[String]) -> bool {
     let Ok(cwd) = user_dirs::current_dir() else {
         return true;
     };
-    let codex_home = user_dirs::env_path("CODEX_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| user_dirs::home().map(|home| home.join(".codex")));
-    let Ok(files) = codex_rule_files(codex_home.as_deref(), &cwd) else {
+    let Some(codex_home) = codex_home(user_dirs::env_path("CODEX_HOME"), user_dirs::home()) else {
+        return true;
+    };
+    let Ok(files) = codex_rule_files(&codex_home, &codex_system_rules(), &cwd) else {
         return true;
     };
     if files.is_empty() {
@@ -85,11 +108,30 @@ fn codex_denies(argv: &[String]) -> bool {
         .map_or(true, |out| codex_blocks(out.success(), &out.stdout))
 }
 
-/// `*.rules` under the Codex home and under `.codex` of `cwd` and above.
+/// `$CODEX_HOME`, or `~/.codex`. `None` when neither can be told.
+fn codex_home(env: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+    env.filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| home.join(".codex")))
+}
+
+/// The rules every user of the machine gets.
+fn codex_system_rules() -> PathBuf {
+    #[cfg(not(test))]
+    {
+        PathBuf::from("/etc/codex/rules")
+    }
+    // A test must not take its result from the developer's machine.
+    #[cfg(test)]
+    {
+        crate::core::test_isolation::root().join("etc/codex/rules")
+    }
+}
+
+/// `*.rules` in `system`, the Codex home and `.codex` of `cwd` and above.
 /// An error when a directory that may hold rules cannot be listed.
-fn codex_rule_files(codex_home: Option<&Path>, cwd: &Path) -> Result<Vec<PathBuf>, ()> {
-    let dirs = codex_home
-        .map(|home| home.join("rules"))
+fn codex_rule_files(codex_home: &Path, system: &Path, cwd: &Path) -> Result<Vec<PathBuf>, ()> {
+    let dirs = [system.to_path_buf(), codex_home.join("rules")]
         .into_iter()
         .chain(user_dirs::ancestors(cwd).map(|dir| dir.join(".codex").join("rules")));
     let mut files = Vec::new();
@@ -425,11 +467,15 @@ mod tests {
         write(&project.join(".codex/rules/b.rules"), "");
         std::fs::create_dir_all(&cwd).expect("mkdir");
 
-        let files = codex_rule_files(Some(&home), &cwd).expect("readable");
+        let system = tmp.path().join("etc");
+        write(&system.join("s.rules"), "");
+
+        let files = codex_rule_files(&home, &system, &cwd).expect("readable");
 
         assert_eq!(
             files,
             vec![
+                system.join("s.rules"),
                 home.join("rules/a.rules"),
                 project.join(".codex/rules/b.rules")
             ]
@@ -441,7 +487,8 @@ mod tests {
         let tmp = test_isolation::tempdir();
         let home = tmp.path().join("codex");
         write(&home.join("rules"), "not a directory entry");
-        assert!(codex_rule_files(Some(&home), tmp.path()).is_ok());
+        let none = tmp.path().join("none");
+        assert!(codex_rule_files(&home, &none, tmp.path()).is_ok());
 
         // A dangling link in place of a rule file cannot be skipped over.
         #[cfg(unix)]
@@ -449,7 +496,9 @@ mod tests {
             let home = tmp.path().join("loop");
             std::fs::create_dir_all(&home).expect("mkdir");
             std::os::unix::fs::symlink(home.join("rules"), home.join("rules")).expect("link");
-            assert!(codex_rule_files(Some(&home), tmp.path()).is_err());
+            assert!(codex_rule_files(&home, &none, tmp.path()).is_err());
+            // The system directory is held to the same.
+            assert!(codex_rule_files(&none, &home.join("rules"), tmp.path()).is_err());
         }
     }
 
@@ -476,6 +525,73 @@ mod tests {
         user_env::with_path("CODEX_HOME", Some(tmp.path()), || {
             assert!(!blocked(&argv("ls"), Host::Codex));
         });
+    }
+
+    #[test]
+    fn test_bare_bash_deny_or_ask_blocks_every_command() {
+        let tmp = test_isolation::tempdir();
+        let settings = tmp.path().join(".claude/settings.json");
+        let _cwd = test_isolation::enter(tmp.path());
+        user_env::with_path("CLAUDE_CONFIG_DIR", Some(tmp.path().join("cfg")), || {
+            for rules in [
+                r#"{"ask":["Bash"]}"#,
+                r#"{"deny":["Bash"]}"#,
+                r#"{"ask":["Bash()"]}"#,
+            ] {
+                write(&settings, &format!(r#"{{"permissions":{rules}}}"#));
+                assert!(blocked(&argv("ls"), Host::Claude), "{rules}");
+            }
+            write(
+                &settings,
+                r#"{"permissions":{"allow":["Bash"],"deny":["Read"]}}"#,
+            );
+            assert!(!blocked(&argv("ls"), Host::Claude));
+        });
+    }
+
+    #[test]
+    fn test_has_read_rules() {
+        let tmp = test_isolation::tempdir();
+        let claude = tmp.path().join(".claude/settings.json");
+        let antigravity = tmp.path().join(".gemini/antigravity-cli/settings.json");
+        let _cwd = test_isolation::enter(tmp.path());
+        test_isolation::with_root(tmp.path(), || {
+            user_env::with_path("CLAUDE_CONFIG_DIR", Some(tmp.path().join("cfg")), || {
+                assert!(!has_read_rules(Host::Claude));
+                assert!(!has_read_rules(Host::Antigravity));
+                assert!(!has_read_rules(Host::Codex));
+                assert!(has_read_rules(Host::Cursor));
+
+                write(&claude, r#"{"permissions":{"deny":["Bash(ls)"]}}"#);
+                write(&antigravity, r#"{"permissions":{"deny":["command(ls)"]}}"#);
+                assert!(!has_read_rules(Host::Claude));
+                assert!(!has_read_rules(Host::Antigravity));
+
+                write(&claude, r#"{"permissions":{"ask":["Read(.env)"]}}"#);
+                write(&antigravity, r#"{"permissions":{"ask":["read_file(a)"]}}"#);
+                assert!(has_read_rules(Host::Claude));
+                assert!(has_read_rules(Host::Antigravity));
+
+                write(&claude, "{");
+                write(&antigravity, "{");
+                assert!(has_read_rules(Host::Claude));
+                assert!(has_read_rules(Host::Antigravity));
+            });
+        });
+    }
+
+    #[test]
+    fn test_codex_home_is_unknown_without_variable_or_home() {
+        assert_eq!(codex_home(None, None), None);
+        assert_eq!(codex_home(Some("".into()), None), None);
+        assert_eq!(
+            codex_home(Some("/c".into()), None),
+            Some(PathBuf::from("/c"))
+        );
+        assert_eq!(
+            codex_home(None, Some("/h".into())),
+            Some(PathBuf::from("/h/.codex"))
+        );
     }
 
     #[test]

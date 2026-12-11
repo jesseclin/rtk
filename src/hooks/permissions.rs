@@ -548,27 +548,7 @@ pub(crate) fn load_claude_read_denies() -> Option<Vec<String>> {
 fn read_denies_from(paths: &[PathBuf], project_root: Option<&Path>) -> Option<Vec<String>> {
     let mut patterns = Vec::new();
     for path in paths {
-        let content = match std::fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => return None,
-        };
-        let content = strip_leading_bom(&content);
-        if content.trim().is_empty() {
-            continue;
-        }
-        let json = crate::core::utils::from_json_str::<Value>(content).ok()?;
-        let Some(permissions) = json.as_object()?.get("permissions") else {
-            continue;
-        };
-        let permissions = permissions.as_object()?;
+        let rules = deny_ask_entries(path)?;
         // Which directory `/path` starts from depends on where the file is, so
         // every candidate is denied.
         let config_dir = path.parent();
@@ -580,30 +560,73 @@ fn read_denies_from(paths: &[PathBuf], project_root: Option<&Path>) -> Option<Ve
                 std::iter::once(dir.to_path_buf()).chain(real)
             })
             .collect();
-        for list in ["deny", "ask"].iter().filter_map(|k| permissions.get(*k)) {
-            for rule in list.as_array()? {
-                let rule = rule.as_str()?.trim();
-                if rule == "Read" {
-                    patterns.push("//**".to_string());
-                    continue;
-                }
-                let Some(inner) = rule.strip_prefix("Read(") else {
-                    continue;
-                };
-                let pattern = inner.strip_suffix(')')?;
-                if pattern.starts_with('/') && !pattern.starts_with("//") {
-                    patterns.extend(
-                        anchors
-                            .iter()
-                            .map(|dir| format!("//{}{pattern}", glob_anchor(dir))),
-                    );
-                } else {
-                    patterns.push(pattern.to_string());
-                }
+        for rule in &rules {
+            if rule == "Read" {
+                patterns.push("//**".to_string());
+                continue;
+            }
+            let Some(inner) = rule.strip_prefix("Read(") else {
+                continue;
+            };
+            let pattern = inner.strip_suffix(')')?;
+            if pattern.starts_with('/') && !pattern.starts_with("//") {
+                patterns.extend(
+                    anchors
+                        .iter()
+                        .map(|dir| format!("//{}{pattern}", glob_anchor(dir))),
+                );
+            } else {
+                patterns.push(pattern.to_string());
             }
         }
     }
     Some(patterns)
+}
+
+/// Whether any settings file denies or asks about the whole Bash tool, which
+/// the `Bash(…)` patterns do not carry. True when a file cannot be understood.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn claude_has_bare_bash() -> bool {
+    get_settings_paths().iter().any(|path| {
+        deny_ask_entries(path).is_none_or(|rules| {
+            rules
+                .iter()
+                .any(|rule| matches!(rule.as_str(), "Bash" | "Bash()"))
+        })
+    })
+}
+
+/// The `permissions.deny` and `.ask` entries of one settings file, none when it
+/// is not there. `None` when it cannot be read or parsed.
+fn deny_ask_entries(path: &Path) -> Option<Vec<String>> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Some(Vec::new());
+        }
+        Err(_) => return None,
+    };
+    let content = strip_leading_bom(&content);
+    let mut entries = Vec::new();
+    if content.trim().is_empty() {
+        return Some(entries);
+    }
+    let json = crate::core::utils::from_json_str::<Value>(content).ok()?;
+    let Some(permissions) = json.as_object()?.get("permissions") else {
+        return Some(entries);
+    };
+    let permissions = permissions.as_object()?;
+    for list in ["deny", "ask"].iter().filter_map(|k| permissions.get(*k)) {
+        for rule in list.as_array()? {
+            entries.push(rule.as_str()?.trim().to_string());
+        }
+    }
+    Some(entries)
 }
 
 /// `dir` as the literal start of a gitignore pattern: its names joined by `/`,

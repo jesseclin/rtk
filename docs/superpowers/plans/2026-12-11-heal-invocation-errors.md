@@ -142,6 +142,12 @@ X must match exactly one argument: equal to it, or, for a flag, its part before 
   ```rust
   pub fn blocked(argv: &[String], host: Host) -> bool;
   pub fn read_denied(path: &Path, host: Host) -> bool;
+  // True when the host has any read rule (Claude `Read(...)` in deny or ask,
+  // Antigravity `read_file(...)`), its settings cannot be read, or the host is
+  // unknown; false for Codex. `read_denied` covers only the path and its
+  // parents: a caller offering a directory to a command that reads under it
+  // (grep, rg) must also treat it as denied when this is true.
+  pub fn has_read_rules(host: Host) -> bool;
   fn codex_blocks(success: bool, stdout: &str) -> bool;
   fn antigravity_blocks(settings_json: &str, argv: &[String]) -> bool;
   ```
