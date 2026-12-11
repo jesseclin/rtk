@@ -1,4 +1,5 @@
 pub mod client;
+pub mod fix;
 pub mod rules;
 pub mod safety;
 

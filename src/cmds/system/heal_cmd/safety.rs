@@ -22,6 +22,15 @@ const FORBIDDEN_TOKENS: &[&str] = &[
     "-fprint", "-fprint0", "-fprintf",
 ];
 
+/// Whether an argument writes, deletes or runs something.
+pub fn is_forbidden(token: &str) -> bool {
+    FORBIDDEN_TOKENS.contains(&token)
+        || token == "-o"
+        || token == "--pre"
+        || token.starts_with("--pre=")
+        || token.starts_with("--output")
+}
+
 /// Split a command into simple arguments, refusing shell operators or metacharacters.
 pub fn split_simple_argv(cmd: &str) -> Option<Vec<String>> {
     let trimmed = cmd.trim();
@@ -81,13 +90,7 @@ pub fn is_eligible_argv(argv: &[String]) -> bool {
 
     // Scan for forbidden tokens / flags anywhere in argv
     for arg in argv {
-        if FORBIDDEN_TOKENS.contains(&arg.as_str()) {
-            return false;
-        }
-        if arg.starts_with('>') || arg.starts_with('<') {
-            return false;
-        }
-        if arg.starts_with("--output") || arg == "-o" {
+        if is_forbidden(arg) || arg.starts_with('>') || arg.starts_with('<') {
             return false;
         }
     }
@@ -186,12 +189,7 @@ pub fn validate_healed_command(
 
     // Check for forbidden tokens
     for arg in &healed_argv {
-        if FORBIDDEN_TOKENS.contains(&arg.as_str())
-            || arg.starts_with("--output")
-            || arg == "-o"
-            || arg.starts_with('>')
-            || arg.starts_with('<')
-        {
+        if is_forbidden(arg) || arg.starts_with('>') || arg.starts_with('<') {
             return Err(SafetyViolation::ForbiddenFlagOrToken(arg.clone()));
         }
     }
@@ -330,6 +328,25 @@ mod tests {
             validate_healed_command(&orig_status, "git diff"),
             Err(SafetyViolation::ForbiddenFlagOrToken(_))
         ));
+    }
+
+    #[test]
+    fn forbidden_tokens_include_those_that_write_or_run() {
+        for token in [
+            "--delete",
+            "-fprint",
+            "--pre",
+            "--pre=sh",
+            "--output=x",
+            "-o",
+        ] {
+            assert!(is_forbidden(token), "{token}");
+        }
+        for token in ["--pretty", "--pre-glob", "--oneline"] {
+            assert!(!is_forbidden(token), "{token}");
+        }
+        assert!(!is_eligible_command("rg --pre sh foo"));
+        assert!(!is_eligible_command("rg --pre=sh foo"));
     }
 
     #[test]
