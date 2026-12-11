@@ -223,6 +223,8 @@ Behaviour:
   ```
   `rtk heal --host claude|codex|antigravity`, default `claude`.
 
+The request sets `"chat_template_kwargs": {"enable_thinking": false}` so a reasoning model does not spend `max_tokens` on thinking. A server that answers 400 gets the request once more without that field. Test both: the field is sent, and a 400 leads to one retry without it.
+
 `run_filtered` passes `display_command(argv)` to `rewrite_command`; when it returns an `rtk …` command, it runs `current_exe()` with the remaining words, otherwise the original argv. Output stays as bytes.
 
 `execute` follows spec "Flow" steps 2–7. Order for step 4: the tool's suggestion if `valid_flag` accepts it, else the model. A path error with no candidates ends without a model call. A model path answer must be one of the candidates.
