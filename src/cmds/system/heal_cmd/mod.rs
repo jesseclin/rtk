@@ -75,20 +75,17 @@ pub fn execute_with_config(command: &[String], cfg: &ResolvedHealConfig) -> Resu
 
     if let Some(healed_str) =
         client::request_healed_command(cfg, &cwd, &orig_display, exit_code, &stderr)
+        && let Ok(healed_argv) = safety::validate_healed_command(command, &healed_str)
+        && let Ok((healed_out, healed_err, healed_code, _)) = run_command_raw(&healed_argv)
+        && healed_code == 0
     {
-        if let Ok(healed_argv) = safety::validate_healed_command(command, &healed_str) {
-            if let Ok((healed_out, healed_err, healed_code, _)) = run_command_raw(&healed_argv) {
-                if healed_code == 0 {
-                    let banner = format!("[rtk: auto-corrected to `{healed_str}`]\n");
-                    return Ok(HealOutcome {
-                        stdout: format!("{banner}{healed_out}"),
-                        stderr: healed_err,
-                        exit_code: 0,
-                        healed_to: Some(healed_str),
-                    });
-                }
-            }
-        }
+        let banner = format!("[rtk: auto-corrected to `{healed_str}`]\n");
+        return Ok(HealOutcome {
+            stdout: format!("{banner}{healed_out}"),
+            stderr: healed_err,
+            exit_code: 0,
+            healed_to: Some(healed_str),
+        });
     }
 
     // Fail open: return the original outcome
@@ -160,7 +157,8 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 2048];
                 let _ = stream.read(&mut buf);
-                let body = r#"{"choices":[{"message":{"content":"<command>git status</command>"}}]}"#;
+                let body =
+                    r#"{"choices":[{"message":{"content":"<command>git status</command>"}}]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
@@ -177,11 +175,18 @@ mod tests {
             api_key: None,
             timeout_ms: 1000,
         };
-        let cmd = vec!["git".to_string(), "status".to_string(), "--not-a-real-flag-xyz".to_string()];
+        let cmd = vec![
+            "git".to_string(),
+            "status".to_string(),
+            "--not-a-real-flag-xyz".to_string(),
+        ];
         let out = execute_with_config(&cmd, &cfg).expect("execution succeeds");
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.healed_to.as_deref(), Some("git status"));
-        assert!(out.stdout.starts_with("[rtk: auto-corrected to `git status`]\n"));
+        assert!(
+            out.stdout
+                .starts_with("[rtk: auto-corrected to `git status`]\n")
+        );
     }
 
     #[test]
@@ -193,7 +198,11 @@ mod tests {
             api_key: None,
             timeout_ms: 50,
         };
-        let cmd = vec!["git".to_string(), "status".to_string(), "--not-a-real-flag-xyz".to_string()];
+        let cmd = vec![
+            "git".to_string(),
+            "status".to_string(),
+            "--not-a-real-flag-xyz".to_string(),
+        ];
         let out = execute_with_config(&cmd, &cfg).expect("execution succeeds");
         assert_ne!(out.exit_code, 0);
         assert!(out.healed_to.is_none());

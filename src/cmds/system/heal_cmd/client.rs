@@ -1,6 +1,7 @@
 //! Prompt building, tag parsing, and synchronous HTTP LLM client for command repair.
 
 use crate::core::config::ResolvedHealConfig;
+use crate::core::http;
 use std::time::Duration;
 
 /// Truncate stderr to at most the last 40 lines and at most 1024 bytes,
@@ -25,11 +26,7 @@ pub fn truncate_stderr(stderr: &str) -> &str {
     }
 
     // 2. Byte truncation: keep at most 1024 bytes from the end
-    let byte_limit_start = if total_bytes > 1024 {
-        total_bytes - 1024
-    } else {
-        0
-    };
+    let byte_limit_start = total_bytes.saturating_sub(1024);
 
     let mut start = line_start.max(byte_limit_start);
     // Advance to the next valid char boundary if needed
@@ -106,23 +103,17 @@ pub fn request_healed_command(
 ) -> Option<String> {
     let url = format!("{}/chat/completions", cfg.endpoint.trim_end_matches('/'));
     let payload = build_request_payload(&cfg.model, cwd, original_cmd, exit_code, stderr);
-    let body_bytes = serde_json::to_vec(&payload).ok()?;
-
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_millis(cfg.timeout_ms))
-        .build();
-
-    let mut req = agent.post(&url).set("Content-Type", "application/json");
+    let mut req = http::global_timeout(ureq::post(&url), Duration::from_millis(cfg.timeout_ms));
     if let Some(key) = &cfg.api_key {
-        req = req.set("Authorization", &format!("Bearer {key}"));
+        req = req.header("Authorization", format!("Bearer {key}"));
     }
 
-    let resp = req.send_bytes(&body_bytes).ok()?;
+    let mut resp = req.send_json(&payload).ok()?;
     if resp.status() != 200 {
         return None;
     }
 
-    let json: serde_json::Value = serde_json::from_reader(resp.into_reader()).ok()?;
+    let json: serde_json::Value = resp.body_mut().read_json().ok()?;
     let content = json
         .pointer("/choices/0/message/content")
         .and_then(|c| c.as_str())?;
@@ -159,7 +150,10 @@ mod tests {
 
     #[test]
     fn test_truncate_stderr_respects_lines_bytes_and_utf8_boundaries() {
-        let many_lines = (1..=60).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let many_lines = (1..=60)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let truncated = truncate_stderr(&many_lines);
         assert_eq!(truncated.lines().count(), 40);
         assert!(truncated.starts_with("line 21"));
@@ -196,7 +190,8 @@ mod tests {
             api_key: None,
             timeout_ms: 1000,
         };
-        let healed = request_healed_command(&cfg, "/repo", "cargo test test_fooo", 101, "no test target");
+        let healed =
+            request_healed_command(&cfg, "/repo", "cargo test test_fooo", 101, "no test target");
         assert_eq!(healed.as_deref(), Some("cargo test test_foo"));
 
         // Slow server triggers timeout fail-open

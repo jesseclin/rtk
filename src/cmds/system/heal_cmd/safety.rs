@@ -20,8 +20,8 @@ const SAFE_STANDALONE_BINARIES: &[&str] = &[
 
 /// Tokens, flags, or subcommands that are strictly forbidden anywhere in argv.
 const FORBIDDEN_TOKENS: &[&str] = &[
-    "--delete", "-delete", "--hard", "--force", "-exec", "-execdir", "-ok", "-okdir",
-    "-fls", "-fprint", "-fprint0", "-fprintf",
+    "--delete", "-delete", "--hard", "--force", "-exec", "-execdir", "-ok", "-okdir", "-fls",
+    "-fprint", "-fprint0", "-fprintf",
 ];
 
 /// Split a command into simple arguments, refusing shell operators or metacharacters.
@@ -201,12 +201,10 @@ pub fn validate_healed_command(
         .unwrap_or(orig_raw_bin);
 
     match bin {
-        "git" | "cargo" | "npm" | "go" | "make" => {
-            if original_argv.get(1) != healed_argv.get(1) {
-                return Err(SafetyViolation::ForbiddenFlagOrToken(
-                    "Subcommand drift not allowed".to_string(),
-                ));
-            }
+        "git" | "cargo" | "npm" | "go" | "make" if original_argv.get(1) != healed_argv.get(1) => {
+            return Err(SafetyViolation::ForbiddenFlagOrToken(
+                "Subcommand drift not allowed".to_string(),
+            ));
         }
         _ => {}
     }
@@ -264,10 +262,18 @@ mod tests {
 
     #[test]
     fn test_validate_healed_command_enforces_binary_boundary() {
-        let orig = vec!["cargo".to_string(), "test".to_string(), "test_fooo".to_string()];
+        let orig = vec![
+            "cargo".to_string(),
+            "test".to_string(),
+            "test_fooo".to_string(),
+        ];
         assert_eq!(
             validate_healed_command(&orig, "cargo test test_foo"),
-            Ok(vec!["cargo".to_string(), "test".to_string(), "test_foo".to_string()])
+            Ok(vec![
+                "cargo".to_string(),
+                "test".to_string(),
+                "test_foo".to_string()
+            ])
         );
         assert_eq!(
             validate_healed_command(&orig, "rm -rf /"),
@@ -337,7 +343,11 @@ mod tests {
 
     #[test]
     fn test_validate_healed_rejects_subcommand_drift() {
-        let orig_test = vec!["cargo".to_string(), "test".to_string(), "test_fooo".to_string()];
+        let orig_test = vec![
+            "cargo".to_string(),
+            "test".to_string(),
+            "test_fooo".to_string(),
+        ];
         assert!(matches!(
             validate_healed_command(&orig_test, "cargo check"),
             Err(SafetyViolation::ForbiddenFlagOrToken(_))
