@@ -29,7 +29,8 @@ never reaches the agent's context. A command that ran and reported a real proble
 
 ## Flow
 
-1. The hook rewrites an eligible command to `rtk heal --host claude -- <command>`.
+1. The hook rewrites an eligible command to `rtk heal --host <host> -- <command>`,
+   unless a deny or ask rule already covers the original.
 2. `rtk heal` runs the command the way RTK would run it with heal off: through
    `rewrite_command`, so the matching filter applies. No matching rule: run raw.
 3. A rule decides whether the outcome is an invocation error. If not, print the
@@ -69,17 +70,46 @@ Exactly one argument, the one the error names. Everything else is byte-identical
   forbidden.
 - **Path:** RTK searches for existing paths with the same file name, or a name
   within edit distance 2, inside the working directory, with a bounded walk that
-  respects `.gitignore`. The model picks from that list only. An empty list means
-  no fix.
+  respects `.gitignore` and skips files that a file-read deny rule covers
+  (`Read(...)` in Claude Code, `read_file(...)` in Antigravity). The model picks
+  from that list only. An empty list means no fix.
 
-## Permissions
+## Hosts and permissions
 
-The corrected command is checked with `check_command_for(cmd, host)`. `Deny`,
-`Ask` and `Defer` mean it is not run: the original output is printed with one line,
-`rtk: not run, your rules cover it: <command>`.
+Claude Code, Codex and Antigravity CLI. Other hosts are not wrapped.
 
-Only the Claude Code hook wraps commands in this version. Other hosts either have
-no rules RTK can read or have not been checked.
+The original command (before wrapping) and the corrected command (before running)
+are both checked against the host's own rules, on the unwrapped argv. A rule that
+denies or asks means no wrap, or no run. In the second case the original output is
+printed with one line, `rtk: not run, your rules cover it: <command>`.
+
+| Host | How rules are checked |
+|---|---|
+| Claude Code | `check_command_for(cmd, Host::Claude)`; `Deny`, `Ask`, `Defer` block |
+| Codex | `codex execpolicy check` over the `rules/*.rules` files in `$CODEX_HOME` and the project's `.codex/`; `forbidden` and `prompt` block. If `codex` cannot be run or its answer cannot be read, block |
+| Antigravity CLI | `deny` and `ask` lists in `~/.gemini/antigravity-cli/settings.json`: `command(...)` as a token prefix, or `regex:` per token |
+
+Limits:
+
+- Codex rules from managed or team config layers are not read.
+- Antigravity App and IDE rule storage is undocumented, so those rules are not
+  seen. Antigravity healing is therefore opt-in (`[heal] antigravity = true`) and
+  documented as CLI only.
+
+## Sandboxes
+
+Codex and Antigravity can run commands without network access, and `rtk heal`
+runs inside that sandbox, so it may not reach a model on localhost.
+
+- Codex: its Linux sandbox sets up its own loopback interface, which suggests a
+  separate network namespace in which the host's localhost is unreachable. Not
+  confirmed: the sandbox failed to start on the development machine.
+- Antigravity: the documentation says sandboxed commands have no network access
+  and does not mention localhost.
+
+**First implementation task:** run a localhost request from a command inside a real
+session of each host. If it is blocked, stop and choose a design for that host
+before building further. RTK does not change sandbox or network settings.
 
 ## What the agent sees
 
@@ -121,7 +151,8 @@ Only the tools in the table. `file`, `stat`, `pytest`, `npm test`, `go test` and
   healed and makes no model request.
 - Replacements that add an argument, remove one, exceed the distance, or use a
   forbidden token are rejected.
-- A corrected command matching a deny rule is not run.
+- For each host: a corrected command matching a deny or ask rule is not run, and
+  an original one is not wrapped.
 - A corrected command that fails for real returns that output and exit code.
 - With heal on, a successful command's output equals heal off.
 - Non-UTF-8 output passes through byte for byte.
