@@ -158,6 +158,28 @@ fn warn_if_missing_table(context: &str, err: &anyhow::Error) {
     }
 }
 
+/// One `rtk heal` attempt, as stored in the `heals` table.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub struct HealRecord {
+    pub command: String,
+    pub rule: &'static str,
+    pub fix: Option<String>,
+    /// "tool" | "model"
+    pub source: Option<&'static str>,
+    /// "fixed" | "refused" | "rejected" | "still_broken" | "model_unavailable"
+    pub outcome: &'static str,
+    pub model_ms: Option<u64>,
+}
+
+/// What `rtk gain --heals` shows.
+#[derive(Debug)]
+pub struct HealSummary {
+    pub by_outcome: Vec<(String, usize)>,
+    /// Time, command, outcome and fix, newest first.
+    pub recent: Vec<(String, String, String, Option<String>)>,
+}
+
 /// Individual command record from tracking history.
 ///
 /// Contains timestamp, command name, and savings metrics for a single execution.
@@ -543,6 +565,8 @@ enum SchemaVersion {
     RecallAccounting = 4,
     /// `parse_failures.project_path` and its index, so a failure is tied to the project it happened in.
     ParseFailuresProject = 5,
+    /// `heals`, the local log of `rtk heal` attempts.
+    Heals = 6,
     // New schema changes go directly above this line.
     Next,
 }
@@ -577,6 +601,7 @@ const MIGRATIONS: &[(SchemaVersion, Migration)] = &[
         SchemaVersion::ParseFailuresProject,
         migrate_parse_failures_project,
     ),
+    (SchemaVersion::Heals, migrate_heals),
 ];
 
 const _: () = {
@@ -698,6 +723,25 @@ fn migrate_parse_failures_project(conn: &Connection) -> Result<()> {
         [],
     )
     .context("Failed to index parse_failures by project")?;
+    Ok(())
+}
+
+fn migrate_heals(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS heals (
+             id INTEGER PRIMARY KEY,
+             timestamp TEXT NOT NULL,
+             project_path TEXT NOT NULL DEFAULT '',
+             command TEXT NOT NULL,
+             rule TEXT NOT NULL,
+             fix TEXT,
+             source TEXT,
+             outcome TEXT NOT NULL,
+             model_ms INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_heals_timestamp ON heals(timestamp);",
+    )
+    .context("Failed to create the heals table")?;
     Ok(())
 }
 
@@ -1245,10 +1289,12 @@ impl Tracker {
             "DELETE FROM engine_attribution WHERE day < ?1",
             params![cutoff_day],
         )?;
+        self.conn
+            .execute("DELETE FROM heals WHERE timestamp < ?1", params![cutoff])?;
         Ok(())
     }
 
-    /// Delete all tracked data (commands + parse_failures + hook_decisions), resetting all stats to zero.
+    /// Delete all tracked data (commands + parse_failures + hook_decisions + heals), resetting all stats to zero.
     pub fn reset_all(&self) -> Result<()> {
         // A reset needs every table, so the migration gets another chance. A step that
         // still fails stops the reset only if it left a table out, and that error says
@@ -1265,6 +1311,7 @@ impl Tracker {
                  DELETE FROM recall_events;
                  DELETE FROM engine_attribution;
                  DELETE FROM classifier_cache;
+                 DELETE FROM heals;
                  COMMIT;",
             )
             .context("Failed to reset tracking database")?;
@@ -1430,6 +1477,62 @@ impl Tracker {
         .inspect_err(|e| warn_if_missing_table("record_parse_failure", e))?;
         self.cleanup_old()?;
         Ok(())
+    }
+
+    /// Record one `rtk heal` attempt. Local only: telemetry never reads this table.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn record_heal(&self, record: &HealRecord) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO heals (timestamp, project_path, command, rule, fix, source, outcome, model_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    Utc::now().to_rfc3339(),
+                    current_project_path_string(),
+                    record.command,
+                    record.rule,
+                    record.fix,
+                    record.source,
+                    record.outcome,
+                    record.model_ms.map(|ms| ms as i64),
+                ],
+            )
+            .context("Failed to record the heal")
+            .inspect_err(|e| warn_if_missing_table("record_heal", e))?;
+        self.cleanup_old()
+    }
+
+    /// Heal counts by outcome, and the `limit` newest heals.
+    pub fn heal_summary(&self, limit: usize) -> Result<HealSummary> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT outcome, COUNT(*) FROM heals
+                 GROUP BY outcome ORDER BY COUNT(*) DESC, outcome",
+            )
+            .context("Failed to prepare the heal count query")?;
+        let by_outcome = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get::<_, i64>(1)?.max(0) as usize))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("Failed to count heals")?;
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT timestamp, command, outcome, fix FROM heals
+                 ORDER BY timestamp DESC, id DESC LIMIT ?1",
+            )
+            .context("Failed to prepare the recent heals query")?;
+        let recent = stmt
+            .query_map(params![limit.min(1000) as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("Failed to read recent heals")?;
+
+        Ok(HealSummary { by_outcome, recent })
     }
 
     /// Record a PreToolUse hook decision at the moment the hook actually ran.
@@ -4558,6 +4661,84 @@ mod tests {
         }
     }
 
+    fn heal(command: &str, outcome: &'static str, fix: Option<&str>) -> HealRecord {
+        HealRecord {
+            command: command.to_string(),
+            rule: "unknown-flag",
+            fix: fix.map(str::to_string),
+            source: fix.map(|_| "tool"),
+            outcome,
+            model_ms: None,
+        }
+    }
+
+    #[test]
+    fn test_upgrade_from_parse_failures_project_adds_heals() {
+        let tmp = test_isolation::tempdir();
+        let db_path = tmp.path().join("history.db");
+        Connection::open(&db_path)
+            .map(|conn| seed_schema(&conn, SchemaVersion::ParseFailuresProject))
+            .expect("open should succeed");
+
+        let conn = upgrade_through_tracker(&db_path);
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        assert!(table_exists(&conn, "heals"), "heals should be created");
+    }
+
+    #[test]
+    fn test_heal_summary_counts_outcomes_and_lists_newest_first() {
+        let tracker = Tracker::new_in_memory().expect("tracker");
+        tracker
+            .record_heal(&heal("git lgo", "fixed", Some("git log")))
+            .expect("first heal");
+        tracker
+            .record_heal(&heal("rm -rff x", "refused", None))
+            .expect("second heal");
+
+        let summary = tracker.heal_summary(10).expect("summary");
+
+        assert_eq!(
+            summary.by_outcome,
+            vec![("fixed".to_string(), 1), ("refused".to_string(), 1)]
+        );
+        let recent: Vec<(&str, &str, Option<&str>)> = summary
+            .recent
+            .iter()
+            .map(|(_, command, outcome, fix)| (command.as_str(), outcome.as_str(), fix.as_deref()))
+            .collect();
+        assert_eq!(
+            recent,
+            vec![
+                ("rm -rff x", "refused", None),
+                ("git lgo", "fixed", Some("git log")),
+            ]
+        );
+        assert_eq!(tracker.heal_summary(1).expect("limited").recent.len(), 1);
+    }
+
+    #[test]
+    fn test_heals_are_dropped_by_retention_and_reset() {
+        let tracker = Tracker::new_in_memory().expect("tracker");
+        tracker
+            .conn
+            .execute(
+                "INSERT INTO heals (timestamp, command, rule, outcome)
+                 VALUES ('2000-01-01T00:00:00+00:00', 'old', 'unknown-flag', 'fixed')",
+                [],
+            )
+            .expect("expired row");
+        tracker
+            .record_heal(&heal("git lgo", "fixed", Some("git log")))
+            .expect("heal");
+        let summary = tracker.heal_summary(10).expect("summary");
+        assert_eq!(summary.by_outcome, vec![("fixed".to_string(), 1)]);
+
+        tracker.reset_all().expect("reset");
+        let summary = tracker.heal_summary(10).expect("after reset");
+        assert!(summary.by_outcome.is_empty());
+        assert!(summary.recent.is_empty());
+    }
+
     /// Creates a table without `IF NOT EXISTS`, so running this step twice on
     /// one database fails, whatever later steps do.
     fn create_replay_probe(conn: &Connection) -> Result<()> {
@@ -5376,7 +5557,7 @@ mod tests {
         assert_eq!(global.top_commands[0], ("cmd_other".to_string(), 2));
     }
 
-    // 16. A database stamped at the previous version gains parse_failures.project_path
+    // 16. A database stamped at version 4 gains parse_failures.project_path
     // on the first gated open, and its existing rows read ''.
     #[test]
     fn test_upgrade_from_recall_accounting_adds_parse_failures_project_path() {
@@ -5402,10 +5583,7 @@ mod tests {
         }
 
         let conn = upgrade_through_tracker(&db_path);
-        assert_eq!(
-            user_version(&conn),
-            SchemaVersion::ParseFailuresProject as i64
-        );
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
         let legacy: String = conn
             .query_row(
                 "SELECT project_path FROM parse_failures WHERE raw_command = 'legacy cmd'",

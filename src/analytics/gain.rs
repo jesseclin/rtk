@@ -1,7 +1,9 @@
 //! Shows users how many tokens RTK has saved them over time.
 
 use crate::core::display_helpers::{format_duration, print_period_table};
-use crate::core::tracking::{DayStats, MonthStats, ParseFailureSummary, Tracker, WeekStats};
+use crate::core::tracking::{
+    DayStats, HealSummary, MonthStats, ParseFailureSummary, Tracker, WeekStats,
+};
 use crate::core::user_dirs;
 use crate::core::utils::{format_tokens, truncate};
 use crate::hooks::hook_check;
@@ -690,6 +692,7 @@ pub fn run(
     all: bool,
     format: &str,
     failures: bool,
+    heals: bool,
     recalls: bool,
     reset: bool,
     yes: bool,
@@ -711,6 +714,10 @@ pub fn run(
 
     if failures {
         return show_failures(&tracker, project_scope.as_deref());
+    }
+
+    if heals {
+        return show_heals(&tracker);
     }
 
     // A bare `rtk gain` auto-launches the live dashboard once the llm-proxy
@@ -1993,6 +2000,46 @@ fn render_failures(summary: &ParseFailureSummary, project_scope: Option<&str>) -
     out
 }
 
+fn show_heals(tracker: &Tracker) -> Result<()> {
+    let summary = tracker
+        .heal_summary(10)
+        .context("Failed to load heal data")?;
+    print!("{}", render_heals(&summary));
+    Ok(())
+}
+
+/// The `rtk gain --heals` report: counts by outcome, then the newest heals.
+fn render_heals(summary: &HealSummary) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+
+    if summary.by_outcome.is_empty() {
+        out.push_str("No heals recorded.\n");
+        return out;
+    }
+
+    let _ = writeln!(out, "{}", styled("RTK Heals", true));
+    let _ = writeln!(out, "{}", "═".repeat(60));
+    for (outcome, count) in &summary.by_outcome {
+        let _ = writeln!(out, "  {count:>4}x  {outcome}");
+    }
+    out.push('\n');
+
+    let _ = writeln!(out, "{}", styled("Recent Heals (last 10)", true));
+    let _ = writeln!(out, "{}", "─".repeat(60));
+    // Stored command text may carry escape sequences.
+    let clean = |text: &str| truncate(&crate::core::utils::sanitize_for_terminal(text), 40);
+    for (time, command, outcome, fix) in &summary.recent {
+        let time = &time[..time.floor_char_boundary(16)];
+        let fix = fix
+            .as_deref()
+            .map(|f| format!(" -> {}", clean(f)))
+            .unwrap_or_default();
+        let _ = writeln!(out, "  {time} [{outcome}] {}{fix}", clean(command));
+    }
+    out
+}
+
 /// Prompt the user to confirm a destructive reset operation.
 /// Defaults to No in non-interactive (piped) environments.
 fn confirm_reset() -> Result<bool> {
@@ -2085,6 +2132,45 @@ fn print_pro_hint_if_due(tracker: &Tracker) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn heals_report_lists_counts_then_recent_heals() {
+        let summary = HealSummary {
+            by_outcome: vec![("fixed".to_string(), 2), ("refused".to_string(), 1)],
+            recent: vec![
+                (
+                    "2026-12-11T10:15:30+00:00".to_string(),
+                    "git lgo".to_string(),
+                    "fixed".to_string(),
+                    Some("git log".to_string()),
+                ),
+                (
+                    "2026-12-11T09:00:00+00:00".to_string(),
+                    "ls \x1b[2J".to_string(),
+                    "refused".to_string(),
+                    None,
+                ),
+            ],
+        };
+
+        let out = render_heals(&summary);
+
+        let counts = out.find("fixed").expect("counts");
+        let recent = out.find("git lgo").expect("recent");
+        assert!(counts < recent, "counts come first:\n{out}");
+        assert!(out.contains("2026-12-11T10:15"));
+        assert!(out.contains("-> git log"));
+        assert!(!out.contains("\x1b[2J"), "stored commands are sanitized");
+    }
+
+    #[test]
+    fn heals_report_says_when_there_is_nothing() {
+        let summary = HealSummary {
+            by_outcome: Vec::new(),
+            recent: Vec::new(),
+        };
+        assert_eq!(render_heals(&summary), "No heals recorded.\n");
+    }
+
     use super::*;
 
     #[cfg(windows)]

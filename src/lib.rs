@@ -141,6 +141,9 @@ struct GainArgs {
     /// Show parse failure log (commands that fell back to raw execution)
     #[arg(short = 'F', long)]
     failures: bool,
+    /// Show what `rtk heal` did: counts by outcome and the newest heals
+    #[arg(long, conflicts_with = "project")]
+    heals: bool,
     /// Show recall efficiency per filter (elisions vs agent recalls)
     #[arg(long)]
     recalls: bool,
@@ -3206,6 +3209,7 @@ fn run_cli() -> Result<i32> {
                 all,
                 format,
                 failures,
+                heals,
                 recalls,
                 reset,
                 yes,
@@ -3253,6 +3257,7 @@ fn run_cli() -> Result<i32> {
                 all,
                 &format,
                 failures,
+                heals,
                 recalls,
                 reset,
                 yes,
@@ -4683,6 +4688,16 @@ mod tests {
                 _ => panic!("Expected Gain command"),
             }
         }
+    }
+
+    #[test]
+    fn test_gain_heals_flag_parses() {
+        let cli = try_parse_cli_from(["rtk", "gain", "--heals"]).expect("parses");
+        match cli.command {
+            Commands::Gain(gain) => assert!(gain.heals),
+            _ => panic!("Expected Gain command"),
+        }
+        assert!(try_parse_cli_from(["rtk", "gain", "--heals", "--project"]).is_err());
     }
 
     #[test]
