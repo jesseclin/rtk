@@ -52,9 +52,12 @@ offending argument. All must match, and the argument must appear in the command.
 | `git status/diff/log/show/branch` | 128, 129 | unknown option, unrecognized argument | flag |
 | `grep`, `rg` | 2 | unrecognized option or flag | flag |
 | `grep`, `rg`, `ls` | 2 | no such file or directory | path |
-| `cat`, `head`, `tail`, `find` | 1 | no such file or directory | path |
+| `cat`, `head`, `tail` | 1 | no such file or directory | path |
 | `find` | 1 | unknown predicate | flag |
 | `cargo check`, `cargo test` | 1 | `error: unexpected argument` | flag |
+
+`find` has no path rule: `rtk find` on a missing directory prints nothing and
+exits 0, so there is no error to match.
 
 Patterns are written against output captured from RTK's filtered command, with a
 fixture per row. A translated or unfamiliar message does not match, so it is left
