@@ -1,5 +1,7 @@
 pub mod client;
 pub mod fix;
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod policy;
 pub mod rules;
 pub mod safety;
 

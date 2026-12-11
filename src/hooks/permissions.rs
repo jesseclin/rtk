@@ -15,7 +15,7 @@ use crate::discover::registry::MAX_MATCHING_PEELS;
 use crate::discover::registry::{MatchingReadings, matching_readings};
 use crate::discover::shell_wrapper::{is_shell_wrapper_candidate, parse_shell_wrapper};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Verdict from checking a command against Claude Code's permission rules.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -537,6 +537,96 @@ fn load_permission_rules_tracking(
     (deny_rules, ask_rules, allow_rules)
 }
 
+/// The `Read(...)` patterns Claude Code's settings deny or ask about, with a
+/// `/path` pattern, relative to its settings file's project, rewritten to
+/// `//absolute`. `None` when a settings file cannot be read or parsed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn load_claude_read_denies() -> Option<Vec<String>> {
+    read_denies_from(&get_settings_paths(), find_project_root().as_deref())
+}
+
+fn read_denies_from(paths: &[PathBuf], project_root: Option<&Path>) -> Option<Vec<String>> {
+    let mut patterns = Vec::new();
+    for path in paths {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        };
+        let content = strip_leading_bom(&content);
+        if content.trim().is_empty() {
+            continue;
+        }
+        let json = crate::core::utils::from_json_str::<Value>(content).ok()?;
+        let Some(permissions) = json.as_object()?.get("permissions") else {
+            continue;
+        };
+        let permissions = permissions.as_object()?;
+        // Which directory `/path` starts from depends on where the file is, so
+        // every candidate is denied.
+        let config_dir = path.parent();
+        let anchors: Vec<PathBuf> = [config_dir, config_dir.and_then(Path::parent), project_root]
+            .into_iter()
+            .flatten()
+            .flat_map(|dir| {
+                let real = dir.canonicalize().ok();
+                std::iter::once(dir.to_path_buf()).chain(real)
+            })
+            .collect();
+        for list in ["deny", "ask"].iter().filter_map(|k| permissions.get(*k)) {
+            for rule in list.as_array()? {
+                let rule = rule.as_str()?.trim();
+                if rule == "Read" {
+                    patterns.push("//**".to_string());
+                    continue;
+                }
+                let Some(inner) = rule.strip_prefix("Read(") else {
+                    continue;
+                };
+                let pattern = inner.strip_suffix(')')?;
+                if pattern.starts_with('/') && !pattern.starts_with("//") {
+                    patterns.extend(
+                        anchors
+                            .iter()
+                            .map(|dir| format!("//{}{pattern}", glob_anchor(dir))),
+                    );
+                } else {
+                    patterns.push(pattern.to_string());
+                }
+            }
+        }
+    }
+    Some(patterns)
+}
+
+/// `dir` as the literal start of a gitignore pattern: its names joined by `/`,
+/// glob characters escaped, no leading separator or drive.
+pub(crate) fn glob_anchor(dir: &Path) -> String {
+    let mut anchor = String::new();
+    for component in dir.components() {
+        let std::path::Component::Normal(name) = component else {
+            continue;
+        };
+        if !anchor.is_empty() {
+            anchor.push('/');
+        }
+        for c in name.to_string_lossy().chars() {
+            if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+                anchor.push('\\');
+            }
+            anchor.push(c);
+        }
+    }
+    anchor
+}
+
 /// Extract Bash-scoped patterns from a JSON array and append them to `target`.
 ///
 /// Only rules with a `Bash(...)` prefix are kept. Non-Bash rules (e.g. `Read(...)`) are ignored.
@@ -981,6 +1071,48 @@ mod tests {
                 project.join(CLAUDE_DIR).join(SETTINGS_LOCAL_JSON),
             ]
         );
+    }
+
+    #[test]
+    fn test_read_denies_anchor_project_relative_patterns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonicalize");
+        let settings = root.join(".claude").join(SETTINGS_JSON);
+        std::fs::create_dir_all(root.join(".claude")).expect("mkdir");
+        std::fs::write(
+            &settings,
+            r#"{"permissions":{"deny":["Read(/s/**)","Read(~/k)","Bash(ls)"],"ask":["Read(.env)","Read"]}}"#,
+        )
+        .expect("write");
+
+        let patterns =
+            read_denies_from(&[settings, root.join("missing.json")], None).expect("settings parse");
+
+        assert!(patterns.contains(&format!("//{}/s/**", glob_anchor(&root))));
+        for kept in ["~/k", ".env", "//**"] {
+            assert!(patterns.iter().any(|p| p == kept), "{kept}: {patterns:?}");
+        }
+        assert!(!patterns.iter().any(|p| p.contains("ls") || p == "/s/**"));
+    }
+
+    #[test]
+    fn test_read_denies_are_unknown_when_settings_cannot_be_understood() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(SETTINGS_JSON);
+        for content in [
+            "{",
+            "[]",
+            r#"{"permissions":{"deny":"Read(a)"}}"#,
+            r#"{"permissions":{"deny":[1]}}"#,
+            r#"{"permissions":{"deny":["Read(a"]}}"#,
+        ] {
+            std::fs::write(&path, content).expect("write");
+            assert_eq!(
+                read_denies_from(std::slice::from_ref(&path), None),
+                None,
+                "{content}"
+            );
+        }
     }
 
     fn rules_from_files(files: &[(&str, Option<&str>)]) -> (Vec<String>, Vec<String>, Vec<String>) {
