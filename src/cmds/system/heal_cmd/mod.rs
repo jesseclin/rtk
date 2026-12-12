@@ -23,7 +23,7 @@ use crate::discover::registry::rewrite_command;
 use crate::hooks::permissions::Host;
 use anyhow::{Context, Result};
 use client::ModelReply;
-use debug_log::{DebugLog, Trace};
+use debug_log::Trace;
 use rules::{ErrorKind, InvocationError};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -92,7 +92,15 @@ pub fn execute_traced(
     trace: &mut Trace,
 ) -> Result<HealOutcome> {
     *trace = Trace::new(display_command(command));
-    let first = run(command)?;
+    // Only a command heal handles is ever logged.
+    trace.loggable = safety::is_eligible_argv(command);
+    let first = match run(command) {
+        Ok(first) => first,
+        Err(error) => {
+            trace.outcome = "spawn-failed";
+            return Err(error);
+        }
+    };
     let stderr = String::from_utf8_lossy(&first.stderr).into_owned();
     trace.first_exit = Some(first.exit_code);
     if first.exit_code != 0 {
@@ -167,6 +175,7 @@ pub fn execute_traced(
         Ok(second) => second,
         Err(_) => {
             record.outcome = "still_broken";
+            trace.outcome = "still-broken";
             trace.verdict = Some("rejected: rerun-failed".to_string());
             return Ok(original(first, Some(record)));
         }
@@ -175,6 +184,7 @@ pub fn execute_traced(
     let second_stderr = String::from_utf8_lossy(&second.stderr);
     if rules::detect(&fixed, second.exit_code, &second.stdout, &second_stderr).is_some() {
         record.outcome = "still_broken";
+        trace.outcome = "still-broken";
         trace.verdict = Some("rejected: still-broken".to_string());
         return Ok(original(first, Some(record)));
     }
@@ -288,6 +298,7 @@ fn propose(
         }
         ModelReply::Unavailable => {
             record.outcome = "model_unavailable";
+            trace.outcome = "model-unavailable";
             trace.verdict = Some("rejected: model-unavailable".to_string());
             return None;
         }
@@ -543,15 +554,19 @@ pub fn run(
     // Only the command as written reads stdin; a repair runs without it.
     let first = Cell::new(true);
     let run_once = |argv: &[String]| run_filtered(argv, first.replace(false));
-    let debug = DebugLog::open(heal_config.debug_log);
     let mut trace = Trace::default();
-    let outcome = execute_traced(command, &cfg, host, &run_once, &mut trace)?;
+    let outcome = match execute_traced(command, &cfg, host, &run_once, &mut trace) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            trace.log(heal_config.debug_log);
+            return Err(error);
+        }
+    };
     let _ = io::stdout().write_all(&outcome.stdout);
     let _ = io::stderr().write_all(&outcome.stderr);
 
-    if let Some(log) = &debug {
-        trace.log(log);
-    }
+    // After the command's output is out; the log is opened only now.
+    trace.log(heal_config.debug_log);
 
     if let Some(record) = &outcome.record {
         if verbose > 0 {
@@ -1331,11 +1346,10 @@ mod tests {
                 ("RTK_HEAL_DEBUG", Some("1")),
             ],
             || {
-                let log = DebugLog::open(false).expect("log");
                 let mut trace = Trace::default();
                 let outcome =
                     execute_traced(command, cfg, Host::Claude, &run, &mut trace).expect("execute");
-                trace.log(&log);
+                trace.log(false);
                 let text = fs::read_to_string(tmp.path().join("data").join(debug_log::FILE_NAME))
                     .expect("log file");
                 assert_eq!(text.lines().count(), 1, "{text}");
@@ -1415,7 +1429,7 @@ mod tests {
             assert_eq!(line["model"], "unreachable");
             assert!(line["model_ms"].is_u64());
             assert_eq!(line["verdict"], "rejected: model-unavailable");
-            assert_eq!(line["outcome"], "rejected");
+            assert_eq!(line["outcome"], "model-unavailable");
         });
     }
 
@@ -1526,9 +1540,117 @@ mod tests {
                     ("RTK_DB_PATH", Some(db.as_str())),
                     ("RTK_HEAL_DEBUG", Some("1")),
                 ],
-                || assert!(DebugLog::open(false).is_none()),
+                || assert!(debug_log::DebugLog::open(false).is_none()),
             );
             assert_eq!(outcome_of(&plain), "model_unavailable");
+        });
+    }
+
+    /// What `run` writes for `command` whose first run is `first`, or `None`
+    /// when no log file exists afterwards.
+    fn log_text_for(command: &[String], first: Result<Ran>) -> Option<String> {
+        let tmp = test_isolation::tempdir();
+        let db = tmp
+            .path()
+            .join("data")
+            .join("history.db")
+            .display()
+            .to_string();
+        let first = RefCell::new(Some(first));
+        let run = |_: &[String]| first.borrow_mut().take().expect("one run");
+        user_env::with_vars(
+            &[
+                ("RTK_DB_PATH", Some(db.as_str())),
+                ("RTK_HEAL_DEBUG", Some("1")),
+            ],
+            || {
+                let mut trace = Trace::default();
+                let _ = execute_traced(command, &unreachable(), Host::Claude, &run, &mut trace);
+                trace.log(false);
+            },
+        );
+        fs::read_to_string(tmp.path().join("data").join(debug_log::FILE_NAME)).ok()
+    }
+
+    #[test]
+    fn debug_log_ignores_commands_heal_does_not_handle() {
+        in_project(|_| {
+            for cmd in ["rm secret", "git push https://u:TOKEN@host/r"] {
+                assert_eq!(
+                    log_text_for(&argv(cmd), Ok(ran(b"", "boom", 1))),
+                    None,
+                    "{cmd}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn debug_log_records_a_first_run_that_cannot_start() {
+        in_project(|_| {
+            let text = log_text_for(&argv("git log"), Err(anyhow::anyhow!("no such program")))
+                .expect("a line");
+            let line: serde_json::Value = serde_json::from_str(text.trim()).expect("json");
+            assert_eq!(line["outcome"], "spawn-failed");
+        });
+    }
+
+    #[test]
+    fn debug_log_keeps_control_characters_on_one_line() {
+        in_project(|_| {
+            let stderr = "x\r\n\u{1b}[31mfatal: bad\u{1b}[0m\n";
+            let text =
+                log_text_for(&argv("git log --onelin"), Ok(ran(b"", stderr, 128))).expect("a line");
+            assert_eq!(text.lines().count(), 1);
+            let line: serde_json::Value = serde_json::from_str(text.trim()).expect("json");
+            assert!(
+                line["stderr"]
+                    .as_str()
+                    .expect("excerpt")
+                    .contains("fatal: bad")
+            );
+        });
+    }
+
+    #[test]
+    fn debug_log_clips_long_fields() {
+        in_project(|_| {
+            let long = "a".repeat(1000);
+            let text = log_text_for(
+                &argv(&format!("git log --{long}")),
+                Ok(ran(b"", GIT_LOG, 128)),
+            )
+            .expect("a line");
+            let line: serde_json::Value = serde_json::from_str(text.trim()).expect("json");
+            assert_eq!(
+                line["command"].as_str().expect("command").chars().count(),
+                300
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_failing_mid_run_changes_nothing_heal_returns() {
+        in_project(|_| {
+            let command = argv("cargo test --al-targets");
+            let runs = || vec![ran(b"", CARGO_TEST, 1), ran(b"ok\n", "", 0)];
+            let (plain, _) = heal_with(&unreachable(), &command, runs());
+            let mut trace = Trace::default();
+            let runs = RefCell::new(VecDeque::from(runs()));
+            let run = |_: &[String]| Ok(runs.borrow_mut().pop_front().expect("run"));
+            let traced = execute_traced(&command, &unreachable(), Host::Claude, &run, &mut trace)
+                .expect("execute");
+            // /dev/full accepts the open and fails every write.
+            let full = fs::OpenOptions::new()
+                .append(true)
+                .open("/dev/full")
+                .expect("open");
+            trace.write(&debug_log::DebugLog::from_file(full));
+            assert_eq!(
+                (&plain.stdout, &plain.stderr, plain.exit_code),
+                (&traced.stdout, &traced.stderr, traced.exit_code)
+            );
         });
     }
 }

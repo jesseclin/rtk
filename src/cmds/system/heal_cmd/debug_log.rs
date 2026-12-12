@@ -7,6 +7,12 @@
 //! holds the API key, a request body or a model reply, and a failure to write
 //! it is ignored, so turning it on cannot change what a command prints,
 //! returns or how long it takes.
+//!
+//! Rotation is not locked: two processes that rotate at the same moment can
+//! lose debug lines, nothing else. The file is only opened when an event is
+//! about to be written, and only if it is a regular file this user owns (a
+//! symlink, FIFO or another user's file is skipped; loose permissions on one's
+//! own file are tightened to 0600).
 
 use crate::core::{tracking, user_env};
 use chrono::{SecondsFormat, Utc};
@@ -22,17 +28,20 @@ const MAX_BYTES: u64 = 1024 * 1024;
 /// Longest stderr excerpt logged, in characters.
 const EXCERPT_CHARS: usize = 200;
 
+/// Longest `command`, `arg` or `replacement` logged, in characters.
+const FIELD_CHARS: usize = 300;
+
 /// An open debug log.
 pub struct DebugLog {
     file: File,
     pid: u32,
-    host: String,
 }
 
 impl DebugLog {
     /// The log, or `None` when debug logging is off (`[heal] debug_log` is
-    /// `config_flag`, or `RTK_HEAL_DEBUG` is `1`/`true`) or the file cannot be
-    /// opened. Off costs one environment read.
+    /// `config_flag`, or `RTK_HEAL_DEBUG` is `1`, `true`, `yes` or `on`) or the
+    /// file cannot be opened safely. Call it only when an event is about to be
+    /// written.
     pub fn open(config_flag: bool) -> Option<DebugLog> {
         if !enabled(config_flag) {
             return None;
@@ -44,26 +53,54 @@ impl DebugLog {
     fn open_in(dir: &Path) -> Option<DebugLog> {
         fs::create_dir_all(dir).ok()?;
         let path: PathBuf = dir.join(FILE_NAME);
-        if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
-            // Replaces an older `.1`; a failure leaves the big file appended to.
-            let _ = fs::rename(&path, dir.join(format!("{FILE_NAME}.1")));
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !safe_own_file(&meta) {
+                    return None;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if meta.mode() & 0o077 != 0 {
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).ok()?;
+                    }
+                }
+                if meta.len() > MAX_BYTES {
+                    // Replaces an older `.1`; a failure leaves the big file appended to.
+                    let _ = fs::rename(&path, dir.join(format!("{FILE_NAME}.1")));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(&path).ok()?;
+        // What was opened, not what was looked at.
+        if !file.metadata().is_ok_and(|m| safe_own_file(&m)) {
+            return None;
         }
         Some(DebugLog {
-            file: options.open(&path).ok()?,
+            file,
             pid: std::process::id(),
-            host: hostname(),
         })
     }
 
-    /// Append one line: `ts`, `pid`, `host`, `event`, then the members of
-    /// `fields` (a JSON object). A failed write is ignored.
+    #[cfg(test)]
+    pub(super) fn from_file(file: File) -> DebugLog {
+        DebugLog {
+            file,
+            pid: std::process::id(),
+        }
+    }
+
+    /// Append one line: `ts`, `pid`, `event`, then the members of `fields` (a
+    /// JSON object). A failed write is ignored.
     pub fn event(&self, event: &str, fields: Value) {
         let mut line = Map::new();
         line.insert(
@@ -71,7 +108,6 @@ impl DebugLog {
             json!(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
         );
         line.insert("pid".to_string(), json!(self.pid));
-        line.insert("host".to_string(), json!(self.host));
         line.insert("event".to_string(), json!(event));
         if let Value::Object(fields) = fields {
             line.extend(fields);
@@ -83,26 +119,42 @@ impl DebugLog {
     }
 }
 
+/// A regular file (not a symlink, FIFO or device) that this user owns.
+fn safe_own_file(meta: &fs::Metadata) -> bool {
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid() == current_uid()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn current_uid() -> u32 {
+    // nosemgrep: unsafe-block
+    unsafe { libc::geteuid() }
+}
+
+/// `text` cut to at most [`FIELD_CHARS`] characters.
+pub fn clip(text: &str) -> String {
+    text.chars().take(FIELD_CHARS).collect()
+}
+
 /// Whether debug logging is on.
 pub fn enabled(config_flag: bool) -> bool {
     config_flag
-        || matches!(
-            user_env::var("RTK_HEAL_DEBUG").as_deref(),
-            Some("1" | "true")
-        )
-}
-
-fn hostname() -> String {
-    user_env::var("HOSTNAME")
-        .or_else(|| user_env::var("COMPUTERNAME"))
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|h| h.trim().to_string())
-                .filter(|h| !h.is_empty())
+        || user_env::var("RTK_HEAL_DEBUG").is_some_and(|v| {
+            ["1", "true", "yes", "on"]
+                .iter()
+                .any(|on| v.trim().eq_ignore_ascii_case(on))
         })
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// What one `execute` did, for the log. Plain data: `execute` fills it in and
@@ -122,6 +174,8 @@ pub struct Trace {
     pub verdict: Option<String>,
     pub rerun_exit: Option<i32>,
     pub outcome: &'static str,
+    /// Whether the run is one heal handles at all; if not, nothing is logged.
+    pub loggable: bool,
 }
 
 impl Trace {
@@ -141,23 +195,33 @@ impl Trace {
         Some(line.trim().chars().take(EXCERPT_CHARS).collect())
     }
 
-    /// Write the `run` event.
-    pub fn log(&self, log: &DebugLog) {
+    /// Write the `run` event, opening the log only now. Nothing is opened or
+    /// written for a command heal does not handle.
+    pub fn log(&self, config_flag: bool) {
+        if !self.loggable {
+            return;
+        }
+        if let Some(log) = DebugLog::open(config_flag) {
+            self.write(&log);
+        }
+    }
+
+    pub(super) fn write(&self, log: &DebugLog) {
         let detected = self
             .detected
             .as_ref()
-            .map(|(rule, kind, arg)| json!({"rule": rule, "kind": kind, "arg": arg}));
+            .map(|(rule, kind, arg)| json!({"rule": rule, "kind": kind, "arg": clip(arg)}));
         log.event(
             "run",
             json!({
-                "command": self.command,
+                "command": clip(&self.command),
                 "exit": self.first_exit,
                 "stderr": self.stderr_excerpt,
                 "detected": detected,
                 "source": self.source,
                 "model": self.model_outcome,
                 "model_ms": self.model_ms,
-                "replacement": self.replacement,
+                "replacement": self.replacement.as_deref().map(clip),
                 "verdict": self.verdict,
                 "rerun_exit": self.rerun_exit,
                 "outcome": self.outcome,
@@ -205,7 +269,7 @@ mod tests {
                     .map(|l| serde_json::from_str(l).expect("json"))
                     .collect();
                 assert_eq!(lines.len(), 2);
-                for key in ["ts", "pid", "host", "event", "result"] {
+                for key in ["ts", "pid", "event", "result"] {
                     assert!(lines[0].get(key).is_some(), "{key}");
                 }
                 assert!(lines[0]["ts"].as_str().expect("ts").ends_with('Z'));
@@ -257,6 +321,50 @@ mod tests {
             ],
             || assert!(DebugLog::open(false).is_none()),
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_fifo_or_foreign_file_is_skipped_and_loose_modes_are_tightened() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        with_data_dir(&[("RTK_HEAL_DEBUG", Some("1"))], |dir| {
+            fs::create_dir_all(dir).expect("mkdir");
+            let target = dir.join("elsewhere");
+            fs::write(&target, "keep").expect("write");
+            symlink(&target, dir.join(FILE_NAME)).expect("symlink");
+            assert!(DebugLog::open(false).is_none());
+            assert_eq!(fs::read_to_string(&target).expect("read"), "keep");
+            fs::remove_file(dir.join(FILE_NAME)).expect("rm");
+
+            let fifo =
+                std::ffi::CString::new(dir.join(FILE_NAME).display().to_string()).expect("path");
+            // nosemgrep: unsafe-block
+            #[allow(unsafe_code)]
+            let made = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+            assert_eq!(made, 0);
+            assert!(DebugLog::open(false).is_none());
+            fs::remove_file(dir.join(FILE_NAME)).expect("rm");
+
+            fs::write(dir.join(FILE_NAME), "").expect("write");
+            fs::set_permissions(dir.join(FILE_NAME), fs::Permissions::from_mode(0o666))
+                .expect("chmod");
+            assert!(DebugLog::open(false).is_some());
+            let mode = fs::metadata(dir.join(FILE_NAME))
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        });
+    }
+
+    #[test]
+    fn debug_values_are_case_insensitive_and_zero_is_off() {
+        for on in ["1", "true", "YES", "On"] {
+            with_data_dir(&[("RTK_HEAL_DEBUG", Some(on))], |_| assert!(enabled(false)));
+        }
+        with_data_dir(&[("RTK_HEAL_DEBUG", Some("0"))], |_| {
+            assert!(!enabled(false))
+        });
     }
 
     #[test]

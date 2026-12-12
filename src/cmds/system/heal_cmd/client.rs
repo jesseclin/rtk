@@ -197,8 +197,7 @@ fn send(
     if status != 200 {
         return Err(SendError::Http(status));
     }
-    let body =
-        http::read_text_lossy(&mut response, MAX_REPLY).map_err(|_| SendError::Unreachable)?;
+    let body = http::read_text_lossy(&mut response, MAX_REPLY).map_err(|_| SendError::Timeout)?;
     let json: serde_json::Value = serde_json::from_str(&body).map_err(|_| SendError::Malformed)?;
     json.pointer("/choices/0/message/content")
         .and_then(|c| c.as_str())

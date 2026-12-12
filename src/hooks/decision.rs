@@ -435,7 +435,6 @@ pub(crate) fn heal_decision(
     if !config.heal.enabled {
         return None;
     }
-    let debug = crate::cmds::system::heal_cmd::debug_log::DebugLog::open(config.heal.debug_log);
     let decision = heal_verdict(
         cmd,
         verdict,
@@ -445,15 +444,27 @@ pub(crate) fn heal_decision(
         &config.hooks.exclude_commands,
         crate::cmds::system::heal_cmd::policy::blocked,
     );
-    if let Some(log) = &debug {
-        log_heal_hook(log, cmd, host, &decision);
+    // Opened only for a command that passed the eligibility check.
+    if heal_hook_is_logged(&decision)
+        && let Some(log) =
+            crate::cmds::system::heal_cmd::debug_log::DebugLog::open(config.heal.debug_log)
+    {
+        log_heal_hook(&log, cmd, host, &decision);
     }
     decision.ok()
 }
 
-/// The debug-log line for one command the hook weighed. The command is written
-/// only once it passed the eligibility check, so it is one of the read-only
-/// commands `rtk heal` wraps; any other command stays out of the log.
+/// Whether the hook's debug log has a line for this decision: only commands
+/// that passed the eligibility check, so any other command never reaches it.
+fn heal_hook_is_logged(decision: &Result<HookDecision, &'static str>) -> bool {
+    !matches!(
+        decision,
+        Err("ineligible-host" | "host-verdict" | "not-eligible")
+    )
+}
+
+/// The debug-log line for one command the hook weighed, written only when
+/// [`heal_hook_is_logged`].
 fn log_heal_hook(
     log: &crate::cmds::system::heal_cmd::debug_log::DebugLog,
     cmd: &str,
@@ -464,11 +475,10 @@ fn log_heal_hook(
         Ok(_) => ("wrapped", "wrapped"),
         Err(reason) => ("not-wrapped", *reason),
     };
-    let seen = !matches!(reason, "ineligible-host" | "host-verdict" | "not-eligible");
     log.event(
         "hook",
         serde_json::json!({
-            "command": seen.then(|| cmd.trim()),
+            "command": crate::cmds::system::heal_cmd::debug_log::clip(cmd.trim()),
             "agent": format!("{host:?}").to_lowercase(),
             "result": result,
             "reason": reason,
@@ -1568,19 +1578,25 @@ mod tests {
     }
 
     #[test]
-    fn test_heal_hook_debug_line_keeps_unwrapped_commands_out() {
+    fn test_heal_hook_debug_logs_only_commands_that_passed_the_eligibility_check() {
         use crate::cmds::system::heal_cmd::debug_log::{DebugLog, FILE_NAME};
+        for reason in ["ineligible-host", "host-verdict", "not-eligible"] {
+            assert!(!heal_hook_is_logged(&Err(reason)));
+        }
+        for reason in ["excluded", "worktree-git", "blocked-by-rules"] {
+            assert!(heal_hook_is_logged(&Err(reason)));
+        }
+        assert!(heal_hook_is_logged(&Ok(HookDecision::Defer)));
         let tmp = crate::core::test_isolation::tempdir();
         let db = tmp.path().join("history.db").display().to_string();
         crate::core::user_env::with_vars(
             &[
                 ("RTK_DB_PATH", Some(db.as_str())),
-                ("RTK_HEAL_DEBUG", Some("1")),
+                ("RTK_HEAL_DEBUG", Some("ON")),
             ],
             || {
                 let log = DebugLog::open(false).expect("log");
                 log_heal_hook(&log, "ls", Host::Claude, &Err("blocked-by-rules"));
-                log_heal_hook(&log, "rm secret", Host::Claude, &Err("not-eligible"));
                 log_heal_hook(
                     &log,
                     "ls",
@@ -1594,14 +1610,31 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).expect("json"))
             .collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["event"], "hook");
         assert_eq!(lines[0]["result"], "not-wrapped");
         assert_eq!(lines[0]["reason"], "blocked-by-rules");
         assert_eq!(lines[0]["command"], "ls");
-        assert!(lines[1]["command"].is_null());
-        assert!(!text.contains("secret"));
-        assert_eq!(lines[2]["result"], "wrapped");
+        assert_eq!(lines[1]["result"], "wrapped");
+    }
+
+    #[test]
+    fn test_heal_hook_debug_off_values_open_nothing() {
+        use crate::cmds::system::heal_cmd::debug_log::{DebugLog, FILE_NAME};
+        let tmp = crate::core::test_isolation::tempdir();
+        let db = tmp
+            .path()
+            .join("data")
+            .join("history.db")
+            .display()
+            .to_string();
+        for off in [None, Some("0"), Some("no")] {
+            crate::core::user_env::with_vars(
+                &[("RTK_DB_PATH", Some(db.as_str())), ("RTK_HEAL_DEBUG", off)],
+                || assert!(DebugLog::open(false).is_none()),
+            );
+        }
+        assert!(!tmp.path().join("data").join(FILE_NAME).exists());
     }
 
     #[test]

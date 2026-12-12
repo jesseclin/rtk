@@ -1483,19 +1483,25 @@ debug_log = true      # or: RTK_HEAL_DEBUG=1
 ```
 
 It appends JSON Lines to `heal-debug.log` next to the tracking database
-(`~/.local/share/rtk/` on Linux; the directory of `RTK_DB_PATH` when set), mode
-0600. Past 1 MiB the file moves to `heal-debug.log.1` and a new one starts. The
+(`~/.local/share/rtk/` on Linux), wherever `RTK_DB_PATH` or `[tracking]
+database_path` points: keep it out of shared directories. The file is mode 0600
+and is skipped if it is a symlink, a FIFO or another user's file. Past 1 MiB it
+moves to `heal-debug.log.1` and a new one starts (two processes rotating at once
+can lose a debug line). `RTK_HEAL_DEBUG` accepts `1`, `true`, `yes` or `on`. The
 log is local only; nothing is sent anywhere, and a failure to write it is ignored.
+Only commands `rtk heal` handles are logged; text is clipped to 300 characters.
 
 - `event: "run"`, one per `rtk heal`: `command`, `exit`, a one-line `stderr` excerpt
   (200 characters, non-zero exit only), `detected` (`rule`, `kind`, `arg`),
   `source` (`tool-suggestion`, `model`, `none`), `model` (`ok`, `unreachable`,
   `timeout`, `malformed`, `http-<status>`) with `model_ms`, `replacement`, `verdict`
   (`rejected: <reason>`, `refused: rules`, `refused: widens-read`, `not-eligible`),
-  `rerun_exit` and `outcome` (`fixed`, `rejected`, `refused`,
-  `not-an-invocation-error`, `skipped-signalled`).
-- `event: "hook"`, one per command the hook weighed while heal is on: `result`
-  (`wrapped` or `not-wrapped`) and a fixed `reason`.
+  `rerun_exit` and `outcome`: `fixed`, `rejected`, `refused`, `still-broken`,
+  `model-unavailable`, `not-an-invocation-error`, `skipped-signalled` or
+  `spawn-failed`.
+- `event: "hook"`, one per eligible command the hook weighed while heal is on: `result`
+  (`wrapped` or `not-wrapped`) and a fixed `reason` (`excluded`, `worktree-git`,
+  `blocked-by-rules`, `wrapped`). Ineligible commands and host verdicts are not logged.
 
 ```bash
 tail -f ~/.local/share/rtk/heal-debug.log
