@@ -1513,7 +1513,8 @@ jq -c 'select(.event=="hook" and .result=="not-wrapped") | {command, reason}' \
   ~/.local/share/rtk/heal-debug.log
 ```
 
-Privacy: commands and stderr excerpts are written in plain text. The API key,
+Privacy: the command's arguments (clipped to 300 characters) and the last line
+of stderr (200 characters) are written verbatim, in plain text. The API key,
 request bodies and model replies never are. Leave the log off if your command
 arguments may hold secrets.
 

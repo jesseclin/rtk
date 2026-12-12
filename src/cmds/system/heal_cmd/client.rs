@@ -167,6 +167,21 @@ impl SendError {
     }
 }
 
+/// Whether a body read failed on the request's time limit.
+fn is_timeout(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            io.kind() == std::io::ErrorKind::TimedOut
+                || io.get_ref().is_some_and(|inner| {
+                    matches!(
+                        inner.downcast_ref::<ureq::Error>(),
+                        Some(ureq::Error::Timeout(_))
+                    )
+                })
+        })
+    })
+}
+
 /// The reply's message text, or why there is none.
 fn send(
     cfg: &ResolvedHealConfig,
@@ -197,7 +212,13 @@ fn send(
     if status != 200 {
         return Err(SendError::Http(status));
     }
-    let body = http::read_text_lossy(&mut response, MAX_REPLY).map_err(|_| SendError::Timeout)?;
+    let body = http::read_text_lossy(&mut response, MAX_REPLY).map_err(|error| {
+        if is_timeout(&error) {
+            SendError::Timeout
+        } else {
+            SendError::Unreachable
+        }
+    })?;
     let json: serde_json::Value = serde_json::from_str(&body).map_err(|_| SendError::Malformed)?;
     json.pointer("/choices/0/message/content")
         .and_then(|c| c.as_str())

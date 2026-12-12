@@ -58,13 +58,6 @@ impl DebugLog {
                 if !safe_own_file(&meta) {
                     return None;
                 }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                    if meta.mode() & 0o077 != 0 {
-                        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).ok()?;
-                    }
-                }
                 if meta.len() > MAX_BYTES {
                     // Replaces an older `.1`; a failure leaves the big file appended to.
                     let _ = fs::rename(&path, dir.join(format!("{FILE_NAME}.1")));
@@ -78,12 +71,25 @@ impl DebugLog {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            // O_NONBLOCK: a FIFO swapped in with no reader fails (ENXIO), never blocks.
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         let file = options.open(&path).ok()?;
         // What was opened, not what was looked at.
-        if !file.metadata().is_ok_and(|m| safe_own_file(&m)) {
+        let meta = file.metadata().ok()?;
+        if !safe_own_file(&meta) {
             return None;
+        }
+        // On the handle, so a path swapped for a symlink since is not followed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if meta.mode() & 0o077 != 0 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+                    .ok()?;
+            }
         }
         Some(DebugLog {
             file,
@@ -342,7 +348,10 @@ mod tests {
             #[allow(unsafe_code)]
             let made = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
             assert_eq!(made, 0);
+            // No reader: the open must fail at once, not wait for one.
+            let started = std::time::Instant::now();
             assert!(DebugLog::open(false).is_none());
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
             fs::remove_file(dir.join(FILE_NAME)).expect("rm");
 
             fs::write(dir.join(FILE_NAME), "").expect("write");
