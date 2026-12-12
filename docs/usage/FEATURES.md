@@ -1471,6 +1471,53 @@ Key points:
   the model, the command runs and its error is printed as it was, unrepaired.
 - `rtk gain --heals` shows how often healing fired and what it did.
 
+#### Debug log
+
+`rtk gain --heals` lists repairs only. To see why a command was **not** repaired
+(no rule matched, the model was unreachable or its answer was rejected, your rules
+refused it, the hook did not wrap it), turn on the debug log. It is off by default:
+
+```toml
+[heal]
+debug_log = true      # or: RTK_HEAL_DEBUG=1
+```
+
+It appends JSON Lines to `heal-debug.log` next to the tracking database
+(`~/.local/share/rtk/` on Linux), wherever `RTK_DB_PATH` or `[tracking]
+database_path` points: keep it out of shared directories. The file is mode 0600
+and is skipped if it is a symlink, a FIFO or another user's file. Past 1 MiB it
+moves to `heal-debug.log.1` and a new one starts (two processes rotating at once
+can lose a debug line). `RTK_HEAL_DEBUG` accepts `1`, `true`, `yes` or `on`. The
+log is local only; nothing is sent anywhere, and a failure to write it is ignored.
+Only commands `rtk heal` handles are logged; text is clipped to 300 characters.
+
+- `event: "run"`, one per `rtk heal`: `command`, `exit`, a one-line `stderr` excerpt
+  (200 characters, non-zero exit only), `detected` (`rule`, `kind`, `arg`),
+  `source` (`tool-suggestion`, `model`, `none`), `model` (`ok`, `unreachable`,
+  `timeout`, `malformed`, `http-<status>`) with `model_ms`, `replacement`, `verdict`
+  (`rejected: <reason>`, `refused: rules`, `refused: widens-read`, `not-eligible`),
+  `rerun_exit` and `outcome`: `fixed`, `rejected`, `refused`, `still-broken`,
+  `model-unavailable`, `not-an-invocation-error`, `skipped-signalled` or
+  `spawn-failed`.
+- `event: "hook"`, one per eligible command the hook weighed while heal is on: `result`
+  (`wrapped` or `not-wrapped`) and a fixed `reason` (`excluded`, `worktree-git`,
+  `blocked-by-rules`, `wrapped`). Ineligible commands and host verdicts are not logged.
+
+```bash
+tail -f ~/.local/share/rtk/heal-debug.log
+# failures that were not healed, and why
+jq -c 'select(.event=="run" and .exit != 0 and .outcome != "fixed")
+       | {command, outcome, verdict, model, detected}' ~/.local/share/rtk/heal-debug.log
+# commands the hook left alone
+jq -c 'select(.event=="hook" and .result=="not-wrapped") | {command, reason}' \
+  ~/.local/share/rtk/heal-debug.log
+```
+
+Privacy: the command's arguments (clipped to 300 characters) and the last line
+of stderr (200 characters) are written verbatim, in plain text. The API key,
+request bodies and model replies never are. Leave the log off if your command
+arguments may hold secrets.
+
 ---
 
 ## Configuration
@@ -1523,6 +1570,7 @@ wrap_fish_scripts = false   # Opt in to handing a fish script back as `rtk run -
 [heal]
 enabled = false             # Repair a mistyped flag or path and run the command again
 antigravity = false         # Also wrap in Antigravity CLI (CLI rules only)
+debug_log = false           # Append why heal did or did not act to heal-debug.log (local)
 endpoint = "http://localhost:11434/v1"  # OpenAI-compatible endpoint
 model = "qwen2.5-coder:1.5b"
 timeout_ms = 3000
@@ -1537,6 +1585,7 @@ timeout_ms = 3000
 | `RTK_TELEMETRY_DISABLED=1` | Disable telemetry |
 | `RTK_HOOK_AUDIT=1` | Enable hook auditing |
 | `RTK_HEAL_ENDPOINT`, `RTK_HEAL_MODEL`, `RTK_HEAL_API_KEY`, `RTK_HEAL_TIMEOUT_MS` | Override the `[heal]` model settings |
+| `RTK_HEAL_DEBUG=1` | Write the `rtk heal` debug log (`heal-debug.log`) |
 | `SKIP_ENV_VALIDATION=1` | Disable env validation (Next.js, etc.) |
 
 ---

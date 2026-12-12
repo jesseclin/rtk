@@ -435,7 +435,7 @@ pub(crate) fn heal_decision(
     if !config.heal.enabled {
         return None;
     }
-    heal_decision_with(
+    let decision = heal_verdict(
         cmd,
         verdict,
         host,
@@ -443,13 +443,54 @@ pub(crate) fn heal_decision(
         config.heal.antigravity,
         &config.hooks.exclude_commands,
         crate::cmds::system::heal_cmd::policy::blocked,
+    );
+    // Opened only for a command that passed the eligibility check.
+    if heal_hook_is_logged(&decision)
+        && let Some(log) =
+            crate::cmds::system::heal_cmd::debug_log::DebugLog::open(config.heal.debug_log)
+    {
+        log_heal_hook(&log, cmd, host, &decision);
+    }
+    decision.ok()
+}
+
+/// Whether the hook's debug log has a line for this decision: only commands
+/// that passed the eligibility check, so any other command never reaches it.
+fn heal_hook_is_logged(decision: &Result<HookDecision, &'static str>) -> bool {
+    !matches!(
+        decision,
+        Err("ineligible-host" | "host-verdict" | "not-eligible")
     )
+}
+
+/// The debug-log line for one command the hook weighed, written only when
+/// [`heal_hook_is_logged`].
+fn log_heal_hook(
+    log: &crate::cmds::system::heal_cmd::debug_log::DebugLog,
+    cmd: &str,
+    host: Host,
+    decision: &Result<HookDecision, &'static str>,
+) {
+    let (result, reason) = match decision {
+        Ok(_) => ("wrapped", "wrapped"),
+        Err(reason) => ("not-wrapped", *reason),
+    };
+    log.event(
+        "hook",
+        serde_json::json!({
+            "command": crate::cmds::system::heal_cmd::debug_log::clip(cmd.trim()),
+            "agent": format!("{host:?}").to_lowercase(),
+            "result": result,
+            "reason": reason,
+        }),
+    );
 }
 
 /// [`heal_decision`] with heal on and its settings and rule check passed in,
 /// so a test never reads the machine's config or rules.
 ///
 /// `blocked` may spawn `codex`, so it runs after every other check.
+#[cfg(test)]
 fn heal_decision_with(
     cmd: &str,
     verdict: PermissionVerdict,
@@ -459,36 +500,54 @@ fn heal_decision_with(
     excluded: &[String],
     blocked: impl FnOnce(&[String], Host) -> bool,
 ) -> Option<HookDecision> {
+    heal_verdict(cmd, verdict, host, cwd, antigravity, excluded, blocked).ok()
+}
+
+/// The decision, or a fixed-string reason the command was not wrapped.
+fn heal_verdict(
+    cmd: &str,
+    verdict: PermissionVerdict,
+    host: Host,
+    cwd: Option<&str>,
+    antigravity: bool,
+    excluded: &[String],
+    blocked: impl FnOnce(&[String], Host) -> bool,
+) -> Result<HookDecision, &'static str> {
     let name = match host {
         Host::Claude => "claude",
         Host::Codex => "codex",
         Host::Antigravity if antigravity => "antigravity",
-        _ => return None,
+        _ => return Err("ineligible-host"),
     };
     if !matches!(
         verdict,
         PermissionVerdict::Allow | PermissionVerdict::Default
     ) {
-        return None;
+        return Err("host-verdict");
     }
     if !crate::cmds::system::heal_cmd::safety::is_eligible_command(cmd) {
-        return None;
+        return Err("not-eligible");
     }
-    let argv = crate::cmds::system::heal_cmd::safety::split_simple_argv(cmd)?;
+    let argv =
+        crate::cmds::system::heal_cmd::safety::split_simple_argv(cmd).ok_or("not-eligible")?;
     let trimmed = cmd.trim();
-    let mut patterns = excluded.to_vec();
-    if cwd.is_some_and(in_claude_worktree) {
-        patterns.push("git".to_string());
+    let user = crate::discover::registry::compile_exclude_patterns(excluded);
+    if crate::discover::registry::is_excluded(trimmed, &user) {
+        return Err("excluded");
     }
-    let compiled = crate::discover::registry::compile_exclude_patterns(&patterns);
-    if crate::discover::registry::is_excluded(trimmed, &compiled) {
-        return None;
+    if cwd.is_some_and(in_claude_worktree) {
+        let mut patterns = excluded.to_vec();
+        patterns.push("git".to_string());
+        let compiled = crate::discover::registry::compile_exclude_patterns(&patterns);
+        if crate::discover::registry::is_excluded(trimmed, &compiled) {
+            return Err("worktree-git");
+        }
     }
     if blocked(&argv, host) {
-        return None;
+        return Err("blocked-by-rules");
     }
     let rewritten = format!("rtk heal --host {name} -- {trimmed}");
-    Some(match verdict {
+    Ok(match verdict {
         PermissionVerdict::Allow => HookDecision::AllowRewrite(rewritten),
         _ => HookDecision::AskRewrite(rewritten, AskOwner::Host),
     })
@@ -1464,6 +1523,118 @@ mod tests {
 
     fn heal(cmd: &str, verdict: PermissionVerdict, host: Host) -> Option<HookDecision> {
         heal_decision_with(cmd, verdict, host, None, true, &[], |_, _| false)
+    }
+
+    #[test]
+    fn test_heal_verdict_names_why_a_command_was_not_wrapped() {
+        let why = |cmd: &str,
+                   verdict: PermissionVerdict,
+                   host: Host,
+                   cwd: Option<&str>,
+                   excluded: &[String],
+                   blocked: bool| {
+            heal_verdict(cmd, verdict, host, cwd, true, excluded, move |_, _| blocked).err()
+        };
+        let allow = PermissionVerdict::Allow;
+        assert_eq!(
+            why("ls", allow, Host::Cursor, None, &[], false),
+            Some("ineligible-host")
+        );
+        assert_eq!(
+            why(
+                "ls",
+                PermissionVerdict::Deny,
+                Host::Claude,
+                None,
+                &[],
+                false
+            ),
+            Some("host-verdict")
+        );
+        assert_eq!(
+            why("rm x", allow, Host::Claude, None, &[], false),
+            Some("not-eligible")
+        );
+        assert_eq!(
+            why("ls", allow, Host::Claude, None, &["ls".to_string()], false),
+            Some("excluded")
+        );
+        assert_eq!(
+            why(
+                "git status",
+                allow,
+                Host::Claude,
+                Some("/r/.claude/worktrees/w"),
+                &[],
+                false
+            ),
+            Some("worktree-git")
+        );
+        assert_eq!(
+            why("ls", allow, Host::Claude, None, &[], true),
+            Some("blocked-by-rules")
+        );
+        assert_eq!(why("ls", allow, Host::Claude, None, &[], false), None);
+    }
+
+    #[test]
+    fn test_heal_hook_debug_logs_only_commands_that_passed_the_eligibility_check() {
+        use crate::cmds::system::heal_cmd::debug_log::{DebugLog, FILE_NAME};
+        for reason in ["ineligible-host", "host-verdict", "not-eligible"] {
+            assert!(!heal_hook_is_logged(&Err(reason)));
+        }
+        for reason in ["excluded", "worktree-git", "blocked-by-rules"] {
+            assert!(heal_hook_is_logged(&Err(reason)));
+        }
+        assert!(heal_hook_is_logged(&Ok(HookDecision::Defer)));
+        let tmp = crate::core::test_isolation::tempdir();
+        let db = tmp.path().join("history.db").display().to_string();
+        crate::core::user_env::with_vars(
+            &[
+                ("RTK_DB_PATH", Some(db.as_str())),
+                ("RTK_HEAL_DEBUG", Some("ON")),
+            ],
+            || {
+                let log = DebugLog::open(false).expect("log");
+                log_heal_hook(&log, "ls", Host::Claude, &Err("blocked-by-rules"));
+                log_heal_hook(
+                    &log,
+                    "ls",
+                    Host::Claude,
+                    &Ok(HookDecision::AllowRewrite("x".to_string())),
+                );
+            },
+        );
+        let text = std::fs::read_to_string(tmp.path().join(FILE_NAME)).expect("log file");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["event"], "hook");
+        assert_eq!(lines[0]["result"], "not-wrapped");
+        assert_eq!(lines[0]["reason"], "blocked-by-rules");
+        assert_eq!(lines[0]["command"], "ls");
+        assert_eq!(lines[1]["result"], "wrapped");
+    }
+
+    #[test]
+    fn test_heal_hook_debug_off_values_open_nothing() {
+        use crate::cmds::system::heal_cmd::debug_log::{DebugLog, FILE_NAME};
+        let tmp = crate::core::test_isolation::tempdir();
+        let db = tmp
+            .path()
+            .join("data")
+            .join("history.db")
+            .display()
+            .to_string();
+        for off in [None, Some("0"), Some("no")] {
+            crate::core::user_env::with_vars(
+                &[("RTK_DB_PATH", Some(db.as_str())), ("RTK_HEAL_DEBUG", off)],
+                || assert!(DebugLog::open(false).is_none()),
+            );
+        }
+        assert!(!tmp.path().join("data").join(FILE_NAME).exists());
     }
 
     #[test]

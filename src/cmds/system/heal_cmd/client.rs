@@ -122,31 +122,76 @@ fn extract_replacement(content: &str) -> Option<String> {
 /// A server that rejects the request with 400 is asked once more without
 /// `chat_template_kwargs`, which strict servers do not accept. Both attempts
 /// share the one timeout.
+#[cfg(test)]
 pub fn request_replacement(cfg: &ResolvedHealConfig, req: &RepairRequest) -> ModelReply {
+    request_replacement_traced(cfg, req).0
+}
+
+/// [`request_replacement`], with how the call went as a short fixed string for
+/// the debug log: `ok`, `timeout`, `unreachable`, `malformed` or `http-<status>`.
+pub fn request_replacement_traced(
+    cfg: &ResolvedHealConfig,
+    req: &RepairRequest,
+) -> (ModelReply, String) {
     let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms);
     let content = match send(cfg, req, true, deadline) {
-        Err(Some(400)) => send(cfg, req, false, deadline),
+        Err(SendError::Http(400)) => send(cfg, req, false, deadline),
         other => other,
     };
     match content {
-        Ok(content) => {
-            extract_replacement(&content).map_or(ModelReply::Invalid, ModelReply::Replacement)
-        }
-        Err(_) => ModelReply::Unavailable,
+        Ok(content) => match extract_replacement(&content) {
+            Some(replacement) => (ModelReply::Replacement(replacement), "ok".to_string()),
+            None => (ModelReply::Invalid, "ok".to_string()),
+        },
+        Err(error) => (ModelReply::Unavailable, error.label()),
     }
 }
 
-/// The reply's message text, or the HTTP status that refused the request
-/// (`None` for any other failure).
+/// Why a request got no message text.
+#[derive(Debug, PartialEq, Eq)]
+enum SendError {
+    Http(u16),
+    Timeout,
+    Unreachable,
+    Malformed,
+}
+
+impl SendError {
+    fn label(&self) -> String {
+        match self {
+            SendError::Http(status) => format!("http-{status}"),
+            SendError::Timeout => "timeout".to_string(),
+            SendError::Unreachable => "unreachable".to_string(),
+            SendError::Malformed => "malformed".to_string(),
+        }
+    }
+}
+
+/// Whether a body read failed on the request's time limit.
+fn is_timeout(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            io.kind() == std::io::ErrorKind::TimedOut
+                || io.get_ref().is_some_and(|inner| {
+                    matches!(
+                        inner.downcast_ref::<ureq::Error>(),
+                        Some(ureq::Error::Timeout(_))
+                    )
+                })
+        })
+    })
+}
+
+/// The reply's message text, or why there is none.
 fn send(
     cfg: &ResolvedHealConfig,
     req: &RepairRequest,
     no_thinking: bool,
     deadline: Instant,
-) -> Result<String, Option<u16>> {
+) -> Result<String, SendError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(None);
+        return Err(SendError::Timeout);
     }
     let url = format!("{}/chat/completions", cfg.endpoint.trim_end_matches('/'));
     let request = ureq::post(&url)
@@ -159,17 +204,26 @@ fn send(
     }
     let mut response = request
         .send_json(build_payload(&cfg.model, req, no_thinking))
-        .map_err(|_| None)?;
+        .map_err(|error| match error {
+            ureq::Error::Timeout(_) => SendError::Timeout,
+            _ => SendError::Unreachable,
+        })?;
     let status = response.status().as_u16();
     if status != 200 {
-        return Err(Some(status));
+        return Err(SendError::Http(status));
     }
-    let body = http::read_text_lossy(&mut response, MAX_REPLY).map_err(|_| None)?;
-    let json: serde_json::Value = serde_json::from_str(&body).map_err(|_| None)?;
+    let body = http::read_text_lossy(&mut response, MAX_REPLY).map_err(|error| {
+        if is_timeout(&error) {
+            SendError::Timeout
+        } else {
+            SendError::Unreachable
+        }
+    })?;
+    let json: serde_json::Value = serde_json::from_str(&body).map_err(|_| SendError::Malformed)?;
     json.pointer("/choices/0/message/content")
         .and_then(|c| c.as_str())
         .map(str::to_string)
-        .ok_or(None)
+        .ok_or(SendError::Malformed)
 }
 
 #[cfg(test)]

@@ -317,6 +317,10 @@ pub struct HealConfig {
     /// Antigravity App and IDE are not readable, so `rtk heal` cannot see them.
     #[serde(default)]
     pub antigravity: bool,
+    /// Append what `rtk heal` and its hook decided to a local `heal-debug.log`.
+    /// `RTK_HEAL_DEBUG=1` turns it on too.
+    #[serde(default)]
+    pub debug_log: bool,
 }
 
 impl Default for HealConfig {
@@ -327,6 +331,7 @@ impl Default for HealConfig {
             model: default_heal_model(),
             timeout_ms: default_heal_timeout_ms(),
             antigravity: false,
+            debug_log: false,
         }
     }
 }
@@ -1186,6 +1191,7 @@ enabled = false
         assert_eq!(cfg.heal.model, "qwen2.5-coder:1.5b");
         assert_eq!(cfg.heal.timeout_ms, 3000);
         assert!(!cfg.heal.antigravity);
+        assert!(!cfg.heal.debug_log);
 
         crate::core::user_env::with_vars(
             &[
