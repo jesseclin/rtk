@@ -1,0 +1,1 @@
+/usr/bin/head: cannot open 'srcc' for reading: No such file or directory

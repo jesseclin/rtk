@@ -313,6 +313,10 @@ pub struct HealConfig {
     pub model: String,
     #[serde(default = "default_heal_timeout_ms")]
     pub timeout_ms: u64,
+    /// Also wrap in Antigravity CLI. Off by default: rules stored by the
+    /// Antigravity App and IDE are not readable, so `rtk heal` cannot see them.
+    #[serde(default)]
+    pub antigravity: bool,
 }
 
 impl Default for HealConfig {
@@ -322,6 +326,7 @@ impl Default for HealConfig {
             endpoint: default_heal_endpoint(),
             model: default_heal_model(),
             timeout_ms: default_heal_timeout_ms(),
+            antigravity: false,
         }
     }
 }
@@ -376,11 +381,6 @@ pub fn hook_rewrite_params() -> (Vec<String>, Vec<String>) {
         c.hooks.exclude_commands.clone(),
         c.hooks.transparent_prefixes.clone(),
     )
-}
-
-/// Check if auto-healing of failed tool calls is enabled.
-pub fn heal_enabled() -> bool {
-    cached_config().heal.enabled
 }
 
 /// Process-wide cached `Config::load()` result, populated on first use.
@@ -1185,6 +1185,7 @@ enabled = false
         assert_eq!(cfg.heal.endpoint, "http://localhost:11434/v1");
         assert_eq!(cfg.heal.model, "qwen2.5-coder:1.5b");
         assert_eq!(cfg.heal.timeout_ms, 3000);
+        assert!(!cfg.heal.antigravity);
 
         crate::core::user_env::with_vars(
             &[
@@ -1211,12 +1212,14 @@ enabled = true
 endpoint = "http://localhost:8080/v1"
 model = "llama3.2:3b"
 timeout_ms = 2500
+antigravity = true
 "#;
         let cfg: Config = toml::from_str(toml_str).expect("valid config toml");
         assert!(cfg.heal.enabled);
         assert_eq!(cfg.heal.endpoint, "http://localhost:8080/v1");
         assert_eq!(cfg.heal.model, "llama3.2:3b");
         assert_eq!(cfg.heal.timeout_ms, 2500);
+        assert!(cfg.heal.antigravity);
     }
 
     #[test]

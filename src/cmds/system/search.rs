@@ -1190,6 +1190,17 @@ fn recursion_set_by(engine: Engine, token: &Token<'_>, tokens: &[Token<'_>]) -> 
     }
 }
 
+/// Whether grep, given `args`, searches a directory operand rather than failing on it. The
+/// last flag that sets the directory action decides ([`recursion_set_by`]).
+pub(crate) fn grep_reads_directories(args: &[String]) -> bool {
+    let tokens = tokenize_search_args(args, Engine::Grep);
+    tokens
+        .iter()
+        .rev()
+        .find_map(|token| recursion_set_by(Engine::Grep, token, &tokens))
+        .unwrap_or(false)
+}
+
 /// True for `-n`/`--line-number` (identical meaning for both engines).
 fn is_show_line_on_token(token: &Token<'_>) -> bool {
     token.is(&LINE_NUMBER)

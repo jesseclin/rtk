@@ -1,28 +1,28 @@
 //! Command eligibility and safety validation for auto-healing.
 
+use crate::core::arg_tokenizer::{
+    TokenKind as ArgKind, before_dashdash, tokenize as tokenize_args,
+};
 use crate::discover::lexer::{TokenKind, contains_unattestable_construct, shell_split, tokenize};
 use std::path::Path;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum SafetyViolation {
-    IneligibleOriginal,
-    EmptyHealed,
-    UnchangedCommand,
-    BinaryMismatch { expected: String, actual: String },
-    ShellMetacharacters,
-    ForbiddenFlagOrToken(String),
-}
-
 /// Standalone safe inspection, search, and reading utilities.
-const SAFE_STANDALONE_BINARIES: &[&str] = &[
-    "grep", "rg", "find", "cat", "ls", "file", "stat", "head", "tail",
-];
+const SAFE_STANDALONE_BINARIES: &[&str] = &["grep", "rg", "find", "cat", "ls", "head", "tail"];
 
 /// Tokens, flags, or subcommands that are strictly forbidden anywhere in argv.
 const FORBIDDEN_TOKENS: &[&str] = &[
     "--delete", "-delete", "--hard", "--force", "-exec", "-execdir", "-ok", "-okdir", "-fls",
     "-fprint", "-fprint0", "-fprintf",
 ];
+
+/// Whether an argument writes, deletes or runs something.
+pub fn is_forbidden(token: &str) -> bool {
+    FORBIDDEN_TOKENS.contains(&token)
+        || token == "-o"
+        || token == "--pre"
+        || token.starts_with("--pre=")
+        || token.starts_with("--output")
+}
 
 /// Split a command into simple arguments, refusing shell operators or metacharacters.
 pub fn split_simple_argv(cmd: &str) -> Option<Vec<String>> {
@@ -61,6 +61,41 @@ pub fn split_simple_argv(cmd: &str) -> Option<Vec<String>> {
     Some(argv)
 }
 
+/// `git branch` long flags that change a branch or its configuration.
+const BRANCH_WRITING_LONG: &[&str] = &[
+    "copy",
+    "create-reflog",
+    "delete",
+    "edit-description",
+    "force",
+    "move",
+    "no-track",
+    "recurse-submodules",
+    "set-upstream",
+    "set-upstream-to",
+    "track",
+    "unset-upstream",
+];
+
+/// `git branch` short flags that change a branch or its configuration.
+const BRANCH_WRITING_SHORT: &[&str] = &["c", "C", "d", "D", "f", "m", "M", "t", "u"];
+
+/// Whether the arguments of `git branch` hold a flag that writes. git takes an
+/// abbreviated long flag (`--forc`), so any prefix of one counts. A flag git
+/// does not know is left alone: it may be the typo to repair.
+fn branch_writes(args: &[String]) -> bool {
+    let tokens = tokenize_args(args);
+    before_dashdash(&tokens)
+        .iter()
+        .any(|token| match token.kind {
+            ArgKind::Long => BRANCH_WRITING_LONG
+                .iter()
+                .any(|long| long.starts_with(token.text)),
+            ArgKind::Short => BRANCH_WRITING_SHORT.contains(&token.text),
+            _ => false,
+        })
+}
+
 /// Check if a command is eligible for auto-healing.
 pub fn is_eligible_command(cmd: &str) -> bool {
     let Some(argv) = split_simple_argv(cmd) else {
@@ -83,13 +118,7 @@ pub fn is_eligible_argv(argv: &[String]) -> bool {
 
     // Scan for forbidden tokens / flags anywhere in argv
     for arg in argv {
-        if FORBIDDEN_TOKENS.contains(&arg.as_str()) {
-            return false;
-        }
-        if arg.starts_with('>') || arg.starts_with('<') {
-            return false;
-        }
-        if arg.starts_with("--output") || arg == "-o" {
+        if is_forbidden(arg) || arg.starts_with('>') || arg.starts_with('<') {
             return false;
         }
     }
@@ -107,24 +136,7 @@ pub fn is_eligible_argv(argv: &[String]) -> bool {
             };
             match subcmd.as_str() {
                 "status" | "diff" | "log" | "show" => true,
-                "branch" => {
-                    // git branch is safe only without delete/move/copy/force flags
-                    !argv.iter().any(|a| {
-                        matches!(
-                            a.as_str(),
-                            "-d" | "-D"
-                                | "--delete"
-                                | "-f"
-                                | "--force"
-                                | "-m"
-                                | "-M"
-                                | "--move"
-                                | "-c"
-                                | "-C"
-                                | "--copy"
-                        )
-                    })
-                }
+                "branch" => !branch_writes(&argv[2..]),
                 _ => false,
             }
         }
@@ -134,100 +146,8 @@ pub fn is_eligible_argv(argv: &[String]) -> bool {
             };
             matches!(subcmd.as_str(), "test" | "check")
         }
-        "pytest" => true,
-        "npm" => {
-            let Some(subcmd) = argv.get(1) else {
-                return false;
-            };
-            matches!(subcmd.as_str(), "test" | "t")
-        }
-        "go" => {
-            let Some(subcmd) = argv.get(1) else {
-                return false;
-            };
-            subcmd == "test"
-        }
-        "make" => {
-            let Some(subcmd) = argv.get(1) else {
-                return false;
-            };
-            matches!(subcmd.as_str(), "test" | "check")
-                && argv
-                    .iter()
-                    .skip(2)
-                    .all(|a| a.starts_with('-') || a == "test" || a == "check")
-        }
         _ => false,
     }
-}
-
-/// Validate that a healed command candidate meets safety invariants relative to the original.
-pub fn validate_healed_command(
-    original_argv: &[String],
-    healed_cmd: &str,
-) -> Result<Vec<String>, SafetyViolation> {
-    if !is_eligible_argv(original_argv) {
-        return Err(SafetyViolation::IneligibleOriginal);
-    }
-
-    let trimmed = healed_cmd.trim();
-    if trimmed.is_empty() {
-        return Err(SafetyViolation::EmptyHealed);
-    }
-
-    let Some(healed_argv) = split_simple_argv(trimmed) else {
-        return Err(SafetyViolation::ShellMetacharacters);
-    };
-
-    if healed_argv == original_argv {
-        return Err(SafetyViolation::UnchangedCommand);
-    }
-
-    let orig_raw_bin = &original_argv[0];
-    let healed_raw_bin = &healed_argv[0];
-
-    // Enforce exact binary invocation path match to prevent path spoofing (/tmp/cat vs cat)
-    if orig_raw_bin != healed_raw_bin {
-        return Err(SafetyViolation::BinaryMismatch {
-            expected: orig_raw_bin.to_string(),
-            actual: healed_raw_bin.to_string(),
-        });
-    }
-
-    // For subcommand-scoped tools, the healed subcommand must match the original subcommand
-    let bin = Path::new(orig_raw_bin)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(orig_raw_bin);
-
-    match bin {
-        "git" | "cargo" | "npm" | "go" | "make" if original_argv.get(1) != healed_argv.get(1) => {
-            return Err(SafetyViolation::ForbiddenFlagOrToken(
-                "Subcommand drift not allowed".to_string(),
-            ));
-        }
-        _ => {}
-    }
-
-    // Check for forbidden tokens
-    for arg in &healed_argv {
-        if FORBIDDEN_TOKENS.contains(&arg.as_str())
-            || arg.starts_with("--output")
-            || arg == "-o"
-            || arg.starts_with('>')
-            || arg.starts_with('<')
-        {
-            return Err(SafetyViolation::ForbiddenFlagOrToken(arg.clone()));
-        }
-    }
-
-    if !is_eligible_argv(&healed_argv) {
-        return Err(SafetyViolation::ForbiddenFlagOrToken(
-            "Healed command is not an eligible safe command".to_string(),
-        ));
-    }
-
-    Ok(healed_argv)
 }
 
 #[cfg(test)]
@@ -244,9 +164,6 @@ mod tests {
         assert!(is_eligible_command("git status"));
         assert!(is_eligible_command("git diff HEAD~1"));
         assert!(is_eligible_command("git log -n 5"));
-        assert!(is_eligible_command("pytest tests/"));
-        assert!(is_eligible_command("npm test"));
-        assert!(is_eligible_command("go test ./..."));
 
         // Destructive or ineligible commands rejected
         assert!(!is_eligible_command("rm -rf target/"));
@@ -261,116 +178,26 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_healed_command_enforces_binary_boundary() {
-        let orig = vec![
-            "cargo".to_string(),
-            "test".to_string(),
-            "test_fooo".to_string(),
-        ];
-        assert_eq!(
-            validate_healed_command(&orig, "cargo test test_foo"),
-            Ok(vec![
-                "cargo".to_string(),
-                "test".to_string(),
-                "test_foo".to_string()
-            ])
-        );
-        assert_eq!(
-            validate_healed_command(&orig, "rm -rf /"),
-            Err(SafetyViolation::BinaryMismatch {
-                expected: "cargo".to_string(),
-                actual: "rm".to_string(),
-            })
-        );
-        // Subcommand boundary for git/cargo/npm/go/make must also stay eligible
-        assert!(validate_healed_command(&orig, "cargo publish").is_err());
+    fn forbidden_tokens_include_those_that_write_or_run() {
+        for token in [
+            "--delete",
+            "-fprint",
+            "--pre",
+            "--pre=sh",
+            "--output=x",
+            "-o",
+        ] {
+            assert!(is_forbidden(token), "{token}");
+        }
+        for token in ["--pretty", "--pre-glob", "--oneline"] {
+            assert!(!is_forbidden(token), "{token}");
+        }
+        assert!(!is_eligible_command("rg --pre sh foo"));
+        assert!(!is_eligible_command("rg --pre=sh foo"));
     }
 
     #[test]
-    fn test_validate_healed_rejects_metacharacters_and_identical_command() {
-        let orig = vec!["grep".to_string(), "foo".to_string(), "bar.txt".to_string()];
-        assert_eq!(
-            validate_healed_command(&orig, "grep foo bar.txt"),
-            Err(SafetyViolation::UnchangedCommand)
-        );
-        assert_eq!(
-            validate_healed_command(&orig, "grep foo bar.txt; rm -rf /"),
-            Err(SafetyViolation::ShellMetacharacters)
-        );
-        assert_eq!(
-            validate_healed_command(&orig, "grep foo $(whoami)"),
-            Err(SafetyViolation::ShellMetacharacters)
-        );
-        assert_eq!(
-            validate_healed_command(&orig, "grep foo bar.txt > /etc/passwd"),
-            Err(SafetyViolation::ShellMetacharacters)
-        );
-        assert!(matches!(
-            validate_healed_command(&["find".into(), ".".into()], "find . -delete"),
-            Err(SafetyViolation::ForbiddenFlagOrToken(_))
-        ));
-    }
-
-    #[test]
-    fn test_validate_healed_rejects_binary_path_spoofing() {
-        let orig = vec!["cat".to_string(), "file.txt".to_string()];
-        assert_eq!(
-            validate_healed_command(&orig, "/tmp/cat file.txt"),
-            Err(SafetyViolation::BinaryMismatch {
-                expected: "cat".to_string(),
-                actual: "/tmp/cat".to_string(),
-            })
-        );
-        assert_eq!(
-            validate_healed_command(&orig, "./cat file.txt"),
-            Err(SafetyViolation::BinaryMismatch {
-                expected: "cat".to_string(),
-                actual: "./cat".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn test_validate_healed_rejects_output_redirection_flags() {
-        let orig_diff = vec!["git".to_string(), "diff".to_string()];
-        assert!(validate_healed_command(&orig_diff, "git diff --output=/etc/passwd").is_err());
-        assert!(validate_healed_command(&orig_diff, "git diff --output /etc/passwd").is_err());
-
-        let orig_find = vec!["find".to_string(), ".".to_string()];
-        assert!(validate_healed_command(&orig_find, "find . -fls /tmp/out").is_err());
-        assert!(validate_healed_command(&orig_find, "find . -fprint /tmp/out").is_err());
-    }
-
-    #[test]
-    fn test_validate_healed_rejects_subcommand_drift() {
-        let orig_test = vec![
-            "cargo".to_string(),
-            "test".to_string(),
-            "test_fooo".to_string(),
-        ];
-        assert!(matches!(
-            validate_healed_command(&orig_test, "cargo check"),
-            Err(SafetyViolation::ForbiddenFlagOrToken(_))
-        ));
-
-        let orig_status = vec!["git".to_string(), "status".to_string()];
-        assert!(matches!(
-            validate_healed_command(&orig_status, "git diff"),
-            Err(SafetyViolation::ForbiddenFlagOrToken(_))
-        ));
-    }
-
-    #[test]
-    fn test_make_and_git_branch_tight_safety() {
-        assert!(is_eligible_command("make test"));
-        assert!(is_eligible_command("make check -j4"));
-        assert!(!is_eligible_command("make clean test"));
-        assert!(!is_eligible_command("make test deploy"));
-
-        let orig_make = vec!["make".to_string(), "test".to_string()];
-        assert!(validate_healed_command(&orig_make, "make check").is_err());
-        assert!(validate_healed_command(&orig_make, "make test deploy").is_err());
-
+    fn test_git_branch_tight_safety() {
         assert!(is_eligible_command("git branch -a"));
         assert!(!is_eligible_command("git branch -D foo"));
         assert!(!is_eligible_command("git branch -f main HEAD~1"));
@@ -387,5 +214,49 @@ mod tests {
                 "foo".to_string()
             ])
         );
+    }
+
+    #[test]
+    fn git_branch_with_a_flag_that_writes_is_not_eligible() {
+        for cmd in [
+            "git branch --edit-description",
+            "git branch --edit",
+            "git branch -u origin/main",
+            "git branch -uorigin/main",
+            "git branch --set-upstream-to=origin/main",
+            "git branch --set-upstream-to origin/main",
+            "git branch --unset-upstream",
+            "git branch --unset",
+            "git branch -df x",
+            "git branch -vD x",
+            "git branch -c a b",
+            "git branch --forc x",
+            "git branch --del x",
+            "git branch --track x origin/x",
+            "git branch -t x origin/x",
+            "git branch --no-track x origin/x",
+            "git branch --create-reflog x",
+            "git branch --recurse-submodules x",
+        ] {
+            assert!(!is_eligible_command(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn git_branch_with_a_mistyped_or_listing_flag_stays_eligible() {
+        for cmd in [
+            "git branch --lsit",
+            "git branch --verbos",
+            "git branch -vv",
+            "git branch -a --contains abc",
+            "git branch --sort=-committerdate",
+            "git branch --format=x",
+            "git branch -l 'feat/*'",
+            "git branch --forcee",
+            // Past `--` everything is a name.
+            "git branch --list -- -d",
+        ] {
+            assert!(is_eligible_command(cmd), "{cmd}");
+        }
     }
 }

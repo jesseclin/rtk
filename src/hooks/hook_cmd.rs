@@ -261,6 +261,19 @@ fn decide_hook_action(cmd: &str, host: permissions::Host, cwd: Option<&str>) -> 
     )
 }
 
+/// [`decide_hook_action`] for a hook `rtk heal` may wrap in: Codex and
+/// Antigravity. Copilot shares `Host::Claude` but keeps [`decide_hook_action`].
+fn decide_healing_hook_action(cmd: &str, host: permissions::Host) -> HookDecision {
+    let verdict = permissions::check_command_for(cmd, host);
+    if verdict != PermissionVerdict::Deny
+        && let Some(healed) = decision::heal_decision(cmd, verdict, host, None)
+    {
+        crate::hooks::rewrite_cmd::track_tee_read(cmd);
+        return healed;
+    }
+    decide_from_verdict(cmd, verdict, permissions::DenyRules::Unattested, None)
+}
+
 /// [`decide_hook_action`] for Claude Code's own hook, the one host whose
 /// settings RTK reads and whose hook asks explicitly for a wrap. Copilot
 /// shares `Host::Claude` for its verdict but judges the returned command
@@ -271,6 +284,11 @@ fn decide_claude_hook_action(cmd: &str, cwd: Option<&str>) -> HookDecision {
         return HookDecision::Deny;
     }
     crate::hooks::rewrite_cmd::track_tee_read(cmd);
+    if let Some(healed) =
+        decision::heal_decision(cmd, permissions.verdict, permissions::Host::Claude, cwd)
+    {
+        return healed;
+    }
     decision::decide_for_claude_hook_at(cmd, &permissions, cwd)
 }
 
@@ -525,7 +543,7 @@ fn run_antigravity_inner(input: &str) -> Value {
         return json!({ "decision": "allow" });
     }
 
-    match decide_hook_action(cmd, permissions::Host::Antigravity, None) {
+    match decide_healing_hook_action(cmd, permissions::Host::Antigravity) {
         HookDecision::Deny => json!({
             "decision": "deny",
             "reason": "Blocked by RTK permission rule"
@@ -1011,7 +1029,7 @@ fn process_codex_payload(v: &Value) -> PayloadAction {
     process_codex_payload_from_decision(
         v,
         cmd,
-        decide_hook_action(cmd, permissions::Host::Codex, None),
+        decide_healing_hook_action(cmd, permissions::Host::Codex),
     )
 }
 
@@ -3739,5 +3757,167 @@ mod tests {
             v.pointer("/hookSpecificOutput/permissionDecision")
                 .is_none()
         );
+    }
+
+    // --- `rtk heal` wraps only in Claude Code, Codex and Antigravity ---
+
+    /// Run `f` with `[heal] enabled = true` plus `extra` in an isolated config,
+    /// home, working directory and Codex home, so no rule of the developer's
+    /// machine can block or allow the wrap.
+    fn with_heal_config<R>(extra: &str, f: impl FnOnce() -> R) -> R {
+        let tmp = test_isolation::tempdir();
+        let _cwd = test_isolation::enter(tmp.path());
+        test_isolation::with_root(tmp.path(), || {
+            let config = user_dirs::config().expect("a test build has a config dir");
+            std::fs::create_dir_all(&config).expect("create config dir");
+            std::fs::write(
+                config.join(crate::core::constants::CONFIG_TOML),
+                format!("[heal]\nenabled = true\n{extra}"),
+            )
+            .expect("write config.toml");
+            user_env::with_path("CODEX_HOME", Some(tmp.path().join("codex")), || {
+                user_env::with_path("CLAUDE_CONFIG_DIR", Some(tmp.path().join("cfg")), f)
+            })
+        })
+    }
+
+    fn rewritten_command(output: &str, pointer: &str) -> String {
+        let v: Value = serde_json::from_str(output).expect("hook output is JSON");
+        v.pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("no {pointer} in {output}"))
+            .to_string()
+    }
+
+    #[test]
+    fn test_heal_wraps_in_claude_codex_and_antigravity_with_their_host() {
+        with_heal_config("antigravity = true\n", || {
+            let claude = run_claude_inner(&claude_input("git status")).expect("rewrite");
+            assert_eq!(
+                rewritten_command(&claude, "/hookSpecificOutput/updatedInput/command"),
+                "rtk heal --host claude -- git status"
+            );
+            let codex = run_codex_inner(&codex_input("git status")).expect("rewrite");
+            assert_eq!(
+                rewritten_command(&codex, "/hookSpecificOutput/updatedInput/command"),
+                "rtk heal --host codex -- git status"
+            );
+            // Codex still needs its protocol-level allow.
+            let v: Value = serde_json::from_str(&codex).expect("json");
+            assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
+            let antigravity = run_antigravity_inner(&antigravity_input("git status"));
+            assert_eq!(antigravity["decision"], "allow");
+            assert_eq!(
+                antigravity["overwrite"]["CommandLine"],
+                "rtk heal --host antigravity -- git status"
+            );
+        });
+    }
+
+    #[test]
+    fn test_heal_does_not_wrap_in_other_hosts() {
+        with_heal_config("antigravity = true\n", || {
+            let cursor = run_cursor_inner(&cursor_input("git status"));
+            assert!(!cursor.contains("rtk heal"), "{cursor}");
+            assert!(cursor.contains("rtk git status"), "{cursor}");
+
+            let gemini = run_gemini_inner(
+                &json!({
+                    "tool_name": "run_shell_command",
+                    "tool_input": { "command": "git status" }
+                })
+                .to_string(),
+            )
+            .expect("gemini output");
+            assert!(!gemini.contains("rtk heal"), "{gemini}");
+
+            let vscode = vscode_response("git status", &vscode_input("Bash", "git status"))
+                .expect("rewrite")
+                .to_string();
+            assert!(!vscode.contains("rtk heal"), "{vscode}");
+            assert!(vscode.contains("rtk git status"), "{vscode}");
+
+            let cli = copilot_cli_response("git status", &json!({ "command": "git status" }))
+                .expect("rewrite")
+                .to_string();
+            assert!(!cli.contains("rtk heal"), "{cli}");
+        });
+    }
+
+    #[test]
+    fn test_heal_antigravity_needs_its_opt_in() {
+        with_heal_config("", || {
+            let antigravity = run_antigravity_inner(&antigravity_input("git status"));
+            assert_eq!(antigravity["overwrite"]["CommandLine"], "rtk git status");
+            // Claude Code needs no opt-in.
+            let claude = run_claude_inner(&claude_input("git status")).expect("rewrite");
+            assert_eq!(
+                rewritten_command(&claude, "/hookSpecificOutput/updatedInput/command"),
+                "rtk heal --host claude -- git status"
+            );
+        });
+    }
+
+    #[test]
+    fn test_heal_off_keeps_the_normal_rewrite_in_the_three_hosts() {
+        let tmp = test_isolation::tempdir();
+        let _cwd = test_isolation::enter(tmp.path());
+        test_isolation::with_root(tmp.path(), || {
+            let claude = run_claude_inner(&claude_input("git status")).expect("rewrite");
+            assert_eq!(
+                rewritten_command(&claude, "/hookSpecificOutput/updatedInput/command"),
+                "rtk git status"
+            );
+            let codex = run_codex_inner(&codex_input("git status")).expect("rewrite");
+            assert_eq!(
+                rewritten_command(&codex, "/hookSpecificOutput/updatedInput/command"),
+                "rtk git status"
+            );
+            let antigravity = run_antigravity_inner(&antigravity_input("git status"));
+            assert_eq!(antigravity["overwrite"]["CommandLine"], "rtk git status");
+        });
+    }
+
+    #[test]
+    fn test_heal_does_not_wrap_git_in_a_claude_worktree() {
+        with_heal_config("", || {
+            let mut payload = claude_input_value("git status");
+            payload["cwd"] = json!("/r/.claude/worktrees/x");
+            assert!(matches!(
+                process_claude_payload(&payload),
+                PayloadAction::Skip { .. }
+            ));
+        });
+    }
+
+    #[test]
+    fn test_heal_does_not_wrap_an_ineligible_asked_or_excluded_command() {
+        with_heal_config("[hooks]\nexclude_commands = [\"^grep\"]\n", || {
+            // Ineligible: it writes.
+            let claude = run_claude_inner(&claude_input("cargo build")).expect("rewrite");
+            assert_eq!(
+                rewritten_command(&claude, "/hookSpecificOutput/updatedInput/command"),
+                "rtk cargo build"
+            );
+            // Excluded.
+            assert!(run_claude_inner(&claude_input("grep -rn foo src")).is_none());
+        });
+        with_heal_config("", || {
+            let settings = test_isolation::root().join(".claude/settings.json");
+            std::fs::create_dir_all(settings.parent().expect("parent")).expect("mkdir");
+            std::fs::write(
+                &settings,
+                r#"{"permissions":{"ask":["Bash(git status)"],"deny":["Bash(git log *)"]}}"#,
+            )
+            .expect("write settings");
+            // Asked.
+            let claude = run_claude_inner(&claude_input("git status")).expect("rewrite");
+            assert_eq!(
+                rewritten_command(&claude, "/hookSpecificOutput/updatedInput/command"),
+                "rtk git status"
+            );
+            // Denied.
+            assert!(run_claude_inner(&claude_input("git log -3")).is_none());
+        });
     }
 }

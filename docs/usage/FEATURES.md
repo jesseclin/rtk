@@ -1141,6 +1141,7 @@ rtk gain --monthly              # Monthly breakdown
 rtk gain --all                  # All breakdowns
 rtk gain --quota -t pro         # Estimate of bash output saved against the monthly quota
 rtk gain --failures             # Parsing failure log (commands that fell back)
+rtk gain --heals                # What `rtk heal` repaired, and what it left alone
 rtk gain --format json          # JSON export (for dashboards)
 rtk gain --format csv           # CSV export
 ```
@@ -1160,6 +1161,7 @@ rtk gain --format csv           # CSV export
 | `--all` | `-a` | All breakdowns |
 | `--format` | `-f` | Output format: `text`, `json`, `csv` |
 | `--failures` | `-F` | Show commands that fell back |
+| `--heals` | | What `rtk heal` did: counts by outcome, then the newest heals |
 
 **Example output (illustrative values):**
 ```
@@ -1416,6 +1418,59 @@ Key points:
   POSIX single quotes disagree); and fish's `&|` pipe, which the rewrite cannot
   re-emit in a form fish accepts.
 
+### Repairing broken calls (`[heal]`)
+
+When an agent writes a command wrongly (a mistyped flag, a path that does not
+exist), `rtk heal` can repair that one argument and run the command again, so the
+agent gets the result instead of an error. It is off by default:
+
+```toml
+[heal]
+enabled = true
+# antigravity = true   # also in Antigravity CLI
+```
+
+With it on, the hook hands an eligible command back as
+`rtk heal --host <host> -- <command>`. `rtk heal` runs it with the same filter as
+without heal. Only when the output is a known invocation error does it ask the
+model for a replacement, check the repaired command against the host's rules, run
+it once and print `[rtk: ...]` above the new result. Anything else is printed
+unchanged, with its exit code.
+
+Key points:
+
+- **Three hosts only:** Claude Code, Codex and Antigravity CLI. Every other
+  host, Copilot included, and `rtk rewrite` keep the normal rewrite.
+- **Antigravity is opt-in** (`antigravity = true`) and covers the CLI only: the
+  rules stored by the Antigravity App and IDE are not readable, so `rtk heal`
+  cannot check a repair against them.
+- **Your rules come first.** A command that your host's rules deny or ask about
+  is not wrapped, and a repair that they would deny or ask about is not run.
+  Claude Code's rules come from its settings files, Codex's from
+  `codex execpolicy` over the `rules/*.rules` files, Antigravity CLI's from
+  `~/.gemini/antigravity-cli/settings.json`.
+- **Only a fixed set of commands is wrapped:** simple argv (no pipes, `&&`,
+  redirects or substitutions) of `git status/diff/log/show/branch`, `grep`, `rg`,
+  `ls`, `cat`, `head`, `tail`, `find`, `cargo check` and `cargo test`, without a
+  flag that writes, deletes or runs something. For `git branch` that means no flag
+  that deletes, moves, copies, forces or configures a branch: `git branch newname`
+  is wrapped, and creates the branch as it does with heal off.
+  `exclude_commands` applies, and `git` is not wrapped in a Claude Code worktree.
+- **English messages:** `rtk heal` runs the command, and the rerun, with
+  `LC_MESSAGES=C` and `LANGUAGE=C`, so the error text the rules match is English
+  on any machine. An `LC_ALL` you set is replaced by the same value in
+  `LC_CTYPE`, `LC_COLLATE`, `LC_TIME`, `LC_NUMERIC` and `LC_MONETARY`, so file
+  names, encoding and sort order keep your locale; nothing outside `rtk heal`
+  is changed.
+- **A repair never widens a read.** When your host has read rules, a repair that
+  turns on recursion (`grep --recursivx` to `--recursive`) or reaches hidden,
+  ignored, symlinked or binary files (`--hidden`, `--no-ignore`, `--follow`,
+  `--text`, `find -follow`) is not run.
+- **The sandbox may stop it.** Codex and Antigravity can run commands without
+  network access, and `rtk heal` runs inside that sandbox. If it cannot reach
+  the model, the command runs and its error is printed as it was, unrepaired.
+- `rtk gain --heals` shows how often healing fired and what it did.
+
 ---
 
 ## Configuration
@@ -1464,6 +1519,13 @@ enabled = false             # Anonymous telemetry (1 ping/day, requires consent)
 [hooks]
 exclude_commands = []       # Commands excluded from automatic rewriting
 wrap_fish_scripts = false   # Opt in to handing a fish script back as `rtk run --shell fish -c`
+
+[heal]
+enabled = false             # Repair a mistyped flag or path and run the command again
+antigravity = false         # Also wrap in Antigravity CLI (CLI rules only)
+endpoint = "http://localhost:11434/v1"  # OpenAI-compatible endpoint
+model = "qwen2.5-coder:1.5b"
+timeout_ms = 3000
 ```
 
 ### Environment variables
@@ -1474,6 +1536,7 @@ wrap_fish_scripts = false   # Opt in to handing a fish script back as `rtk run -
 | `RTK_TEE_DIR` | Override the tee directory ("tee" mode) |
 | `RTK_TELEMETRY_DISABLED=1` | Disable telemetry |
 | `RTK_HOOK_AUDIT=1` | Enable hook auditing |
+| `RTK_HEAL_ENDPOINT`, `RTK_HEAL_MODEL`, `RTK_HEAL_API_KEY`, `RTK_HEAL_TIMEOUT_MS` | Override the `[heal]` model settings |
 | `SKIP_ENV_VALIDATION=1` | Disable env validation (Next.js, etc.) |
 
 ---

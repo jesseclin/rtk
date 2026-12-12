@@ -1,8 +1,33 @@
-//! Prompt building, tag parsing, and synchronous HTTP LLM client for command repair.
+//! Asks the repair model for one replacement argument.
+//!
+//! The model sees text the failed command printed, so its answer is untrusted:
+//! the caller validates it before anything runs.
 
 use crate::core::config::ResolvedHealConfig;
 use crate::core::http;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// The most of a reply body read.
+const MAX_REPLY: u64 = 64 * 1024;
+
+/// What the model is asked to repair.
+pub struct RepairRequest<'a> {
+    pub cwd: &'a str,
+    pub command: &'a str,
+    pub bad_arg: &'a str,
+    pub stderr: &'a str,
+    /// Existing paths the answer must be one of; empty for a flag.
+    pub candidates: &'a [String],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ModelReply {
+    Replacement(String),
+    /// An answer without exactly one usable `<replacement>`.
+    Invalid,
+    /// No answer: unreachable, slow, refused, or not a chat completion.
+    Unavailable,
+}
 
 /// Truncate stderr to at most the last 40 lines and at most 1024 bytes,
 /// slicing at a valid UTF-8 character boundary.
@@ -37,115 +62,279 @@ pub fn truncate_stderr(stderr: &str) -> &str {
     &stderr[start..]
 }
 
-/// Extract command string enclosed in `<command>...</command>` tags.
-pub fn extract_command_tag(response_text: &str) -> Option<String> {
-    let start_tag = "<command>";
-    let end_tag = "</command>";
+const SYSTEM_PROMPT: &str = "You correct one wrongly written argument of a terminal command.\n\
+     Reply with only the corrected argument inside <replacement></replacement> tags.\n\
+     Never add or remove arguments. Do not explain.";
 
-    let start_idx = response_text.find(start_tag)? + start_tag.len();
-    let end_idx = response_text[start_idx..].find(end_tag)? + start_idx;
-
-    let cmd = response_text[start_idx..end_idx].trim();
-    if cmd.is_empty() || cmd.contains('\n') || cmd.contains('\r') {
-        return None;
-    }
-
-    // Strip optional surrounding backticks if the model enclosed it in `...`
-    let unquoted = if cmd.starts_with('`') && cmd.ends_with('`') && cmd.len() >= 2 {
-        cmd[1..cmd.len() - 1].trim()
-    } else {
-        cmd
-    };
-
-    if unquoted.is_empty() {
-        None
-    } else {
-        Some(unquoted.to_string())
-    }
-}
-
-/// Format the OpenAI-compatible JSON payload for the repair completion request.
-pub fn build_request_payload(
-    model: &str,
-    cwd: &str,
-    original_cmd: &str,
-    exit_code: i32,
-    stderr: &str,
-) -> serde_json::Value {
-    let truncated = truncate_stderr(stderr);
-    let system_prompt = "You are a deterministic CLI repair assistant. Fix the failed terminal command.\n\
-                         Return ONLY the corrected command enclosed in <command>...</command> tags.\n\
-                         Do not explain. Do not include markdown code blocks.";
-    let user_prompt = format!(
-        "Directory: {cwd}\nOriginal Command: {original_cmd}\nExit Code: {exit_code}\nError Output:\n{truncated}"
+/// The OpenAI-compatible chat request for `req`. With `no_thinking`, a
+/// reasoning model is asked not to spend its tokens thinking.
+fn build_payload(model: &str, req: &RepairRequest, no_thinking: bool) -> serde_json::Value {
+    let mut prompt = format!(
+        "Directory: {}\nCommand: {}\nWrong argument: {}\nError output:\n{}",
+        req.cwd,
+        req.command,
+        req.bad_arg,
+        truncate_stderr(req.stderr)
     );
-
-    serde_json::json!({
+    if !req.candidates.is_empty() {
+        prompt.push_str("\nExisting paths; answer with one of them exactly:\n");
+        for candidate in req.candidates {
+            prompt.push_str(candidate);
+            prompt.push('\n');
+        }
+    }
+    let mut payload = serde_json::json!({
         "model": model,
         "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt }
+            { "role": "system", "content": SYSTEM_PROMPT },
+            { "role": "user", "content": prompt }
         ],
         "temperature": 0.0,
         "max_tokens": 128
-    })
+    });
+    if no_thinking {
+        payload["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+    }
+    payload
 }
 
-/// Synchronously request a repaired command from the configured LLM endpoint.
-///
-/// Returns `None` on any transport failure, timeout, non-200 status, or invalid response format.
-pub fn request_healed_command(
-    cfg: &ResolvedHealConfig,
-    cwd: &str,
-    original_cmd: &str,
-    exit_code: i32,
-    stderr: &str,
-) -> Option<String> {
-    let url = format!("{}/chat/completions", cfg.endpoint.trim_end_matches('/'));
-    let payload = build_request_payload(&cfg.model, cwd, original_cmd, exit_code, stderr);
-    let mut req = http::global_timeout(ureq::post(&url), Duration::from_millis(cfg.timeout_ms));
-    if let Some(key) = &cfg.api_key {
-        req = req.header("Authorization", format!("Bearer {key}"));
-    }
-
-    let mut resp = req.send_json(&payload).ok()?;
-    if resp.status() != 200 {
+/// The one argument inside `<replacement>…</replacement>`, without surrounding
+/// space or backticks.
+fn extract_replacement(content: &str) -> Option<String> {
+    const OPEN: &str = "<replacement>";
+    const CLOSE: &str = "</replacement>";
+    let (_, rest) = content.split_once(OPEN)?;
+    let (inner, after) = rest.split_once(CLOSE)?;
+    if after.contains(OPEN) {
         return None;
     }
+    let inner = inner.trim();
+    let inner = inner
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .unwrap_or(inner);
+    let usable = !inner.is_empty() && !inner.chars().any(char::is_control) && inner.trim() == inner;
+    usable.then(|| inner.to_string())
+}
 
-    let json: serde_json::Value = resp.body_mut().read_json().ok()?;
-    let content = json
-        .pointer("/choices/0/message/content")
-        .and_then(|c| c.as_str())?;
+/// Ask the model at `cfg` for the argument to put in place of `req.bad_arg`.
+///
+/// A server that rejects the request with 400 is asked once more without
+/// `chat_template_kwargs`, which strict servers do not accept. Both attempts
+/// share the one timeout.
+pub fn request_replacement(cfg: &ResolvedHealConfig, req: &RepairRequest) -> ModelReply {
+    let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms);
+    let content = match send(cfg, req, true, deadline) {
+        Err(Some(400)) => send(cfg, req, false, deadline),
+        other => other,
+    };
+    match content {
+        Ok(content) => {
+            extract_replacement(&content).map_or(ModelReply::Invalid, ModelReply::Replacement)
+        }
+        Err(_) => ModelReply::Unavailable,
+    }
+}
 
-    extract_command_tag(content)
+/// The reply's message text, or the HTTP status that refused the request
+/// (`None` for any other failure).
+fn send(
+    cfg: &ResolvedHealConfig,
+    req: &RepairRequest,
+    no_thinking: bool,
+    deadline: Instant,
+) -> Result<String, Option<u16>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(None);
+    }
+    let url = format!("{}/chat/completions", cfg.endpoint.trim_end_matches('/'));
+    let request = ureq::post(&url)
+        .config()
+        .http_status_as_error(false)
+        .build();
+    let mut request = http::global_timeout(request, remaining);
+    if let Some(key) = &cfg.api_key {
+        request = request.header("Authorization", format!("Bearer {key}"));
+    }
+    let mut response = request
+        .send_json(build_payload(&cfg.model, req, no_thinking))
+        .map_err(|_| None)?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(Some(status));
+    }
+    let body = http::read_text_lossy(&mut response, MAX_REPLY).map_err(|_| None)?;
+    let json: serde_json::Value = serde_json::from_str(&body).map_err(|_| None)?;
+    json.pointer("/choices/0/message/content")
+        .and_then(|c| c.as_str())
+        .map(str::to_string)
+        .ok_or(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::config::ResolvedHealConfig;
-    use std::io::{Read, Write};
+    use crate::core::http::test_server::{serve_each, serve_once};
     use std::net::TcpListener;
     use std::thread;
-    use std::time::Duration;
+
+    fn cfg(endpoint: String, timeout_ms: u64) -> ResolvedHealConfig {
+        ResolvedHealConfig {
+            enabled: true,
+            endpoint,
+            model: "test".to_string(),
+            api_key: None,
+            timeout_ms,
+        }
+    }
+
+    fn local(port: u16) -> ResolvedHealConfig {
+        cfg(format!("http://127.0.0.1:{port}/v1"), 2000)
+    }
+
+    fn completion(content: &str) -> Vec<u8> {
+        serde_json::json!({"choices": [{"message": {"content": content}}]})
+            .to_string()
+            .into_bytes()
+    }
+
+    const NO_CANDIDATES: &[String] = &[];
+
+    fn flag_request() -> RepairRequest<'static> {
+        RepairRequest {
+            cwd: "/repo",
+            command: "git log --onelin -3",
+            bad_arg: "--onelin",
+            stderr: "fatal: unrecognized argument: --onelin\n",
+            candidates: NO_CANDIDATES,
+        }
+    }
 
     #[test]
-    fn test_extract_command_tag_cases() {
+    fn reads_the_replacement_and_asks_the_model_not_to_think() {
+        let (port, server) = serve_once(completion("<replacement>--oneline</replacement>"));
+        let reply = request_replacement(&local(port), &flag_request());
+        let request = server.join().expect("server");
+        assert_eq!(reply, ModelReply::Replacement("--oneline".to_string()));
+        let (_, body) = request.split_once("\r\n\r\n").expect("a body");
+        let body: serde_json::Value = serde_json::from_str(body).expect("JSON");
         assert_eq!(
-            extract_command_tag("<command>cargo test test_foo</command>"),
-            Some("cargo test test_foo".to_string())
+            body["chat_template_kwargs"],
+            serde_json::json!({"enable_thinking": false})
         );
+        assert!(request.contains("--onelin"));
+    }
+
+    #[test]
+    fn a_400_is_retried_once_without_the_thinking_switch() {
+        let (port, server) = serve_each(vec![
+            ("400 Bad Request", "", b"{}".to_vec()),
+            (
+                "200 OK",
+                "",
+                completion("<replacement>--oneline</replacement>"),
+            ),
+        ]);
+        let reply = request_replacement(&local(port), &flag_request());
+        let requests = server.join().expect("server");
+        assert_eq!(reply, ModelReply::Replacement("--oneline".to_string()));
+        assert!(requests[0].contains("chat_template_kwargs"));
+        assert!(!requests[1].contains("chat_template_kwargs"));
+    }
+
+    #[test]
+    fn a_second_400_or_another_error_is_unavailable() {
+        let (port, server) = serve_each(vec![
+            ("400 Bad Request", "", b"{}".to_vec()),
+            ("400 Bad Request", "", b"{}".to_vec()),
+        ]);
         assert_eq!(
-            extract_command_tag("Here is the fix:\n<command>  grep -rn foo src/  </command>\n"),
-            Some("grep -rn foo src/".to_string())
+            request_replacement(&local(port), &flag_request()),
+            ModelReply::Unavailable
         );
-        assert_eq!(extract_command_tag("<command>   </command>"), None);
-        assert_eq!(extract_command_tag("cargo test test_foo"), None);
+        server.join().expect("server");
+
+        let (port, server) = serve_each(vec![("500 Internal Server Error", "", b"{}".to_vec())]);
         assert_eq!(
-            extract_command_tag("<command>grep foo\nrm -rf /</command>"),
-            None
+            request_replacement(&local(port), &flag_request()),
+            ModelReply::Unavailable
         );
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn the_prompt_lists_path_candidates() {
+        let candidates = vec!["src".to_string(), "docs/src".to_string()];
+        let req = RepairRequest {
+            cwd: "/repo",
+            command: "ls srcc",
+            bad_arg: "srcc",
+            stderr: "ls: cannot access 'srcc': No such file or directory\n",
+            candidates: &candidates,
+        };
+        let (port, server) = serve_once(completion("<replacement>src</replacement>"));
+        let reply = request_replacement(&local(port), &req);
+        let request = server.join().expect("server");
+        assert_eq!(reply, ModelReply::Replacement("src".to_string()));
+        assert!(request.contains("docs/src"));
+    }
+
+    #[test]
+    fn an_answer_without_one_clean_replacement_is_invalid() {
+        for content in [
+            "Use --oneline instead.",
+            "<replacement></replacement>",
+            "<replacement>  </replacement>",
+            "<replacement>--oneline\n-p</replacement>",
+            "<replacement>--oneline</replacement><replacement>--all</replacement>",
+            "<replacement>--oneline",
+        ] {
+            let (port, server) = serve_once(completion(content));
+            let reply = request_replacement(&local(port), &flag_request());
+            server.join().expect("server");
+            assert_eq!(reply, ModelReply::Invalid, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn surrounding_space_and_backticks_are_dropped() {
+        let (port, server) = serve_once(completion("<replacement> `my file.txt` </replacement>"));
+        let reply = request_replacement(&local(port), &flag_request());
+        server.join().expect("server");
+        assert_eq!(reply, ModelReply::Replacement("my file.txt".to_string()));
+    }
+
+    #[test]
+    fn unreachable_slow_or_malformed_is_unavailable() {
+        let unreachable = cfg("http://127.0.0.1:1/v1".to_string(), 200);
+        assert_eq!(
+            request_replacement(&unreachable, &flag_request()),
+            ModelReply::Unavailable
+        );
+
+        // nosemgrep: raw-socket-usage -- test-only stand-in for a slow endpoint
+        let slow = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = slow.local_addr().expect("addr").port();
+        thread::spawn(move || {
+            if let Ok((_stream, _)) = slow.accept() {
+                thread::sleep(Duration::from_millis(800));
+            }
+        });
+        let slow_cfg = cfg(format!("http://127.0.0.1:{port}/v1"), 100);
+        let started = Instant::now();
+        assert_eq!(
+            request_replacement(&slow_cfg, &flag_request()),
+            ModelReply::Unavailable
+        );
+        assert!(started.elapsed() < Duration::from_millis(700));
+
+        let (port, server) = serve_once("not json");
+        assert_eq!(
+            request_replacement(&local(port), &flag_request()),
+            ModelReply::Unavailable
+        );
+        server.join().expect("server");
     }
 
     #[test]
@@ -158,58 +347,10 @@ mod tests {
         assert_eq!(truncated.lines().count(), 40);
         assert!(truncated.starts_with("line 21"));
 
-        // Multi-byte UTF-8 ("é" is 2 bytes, "🦀" is 4 bytes) exceeding 1024 bytes
+        // Multi-byte UTF-8 ("🦀" is 4 bytes) exceeding 1024 bytes
         let utf8_heavy = "🦀".repeat(400); // 1600 bytes
         let truncated_utf8 = truncate_stderr(&utf8_heavy);
         assert!(truncated_utf8.len() <= 1024);
         assert_eq!(truncated_utf8.len() % 4, 0);
-    }
-
-    #[test]
-    fn test_request_healed_command_success_and_timeout() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf);
-                let body = r#"{"choices":[{"message":{"content":"<command>cargo test test_foo</command>"}}]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        });
-
-        let cfg = ResolvedHealConfig {
-            enabled: true,
-            endpoint: format!("http://{addr}/v1"),
-            model: "qwen2.5-coder:1.5b".to_string(),
-            api_key: None,
-            timeout_ms: 1000,
-        };
-        let healed =
-            request_healed_command(&cfg, "/repo", "cargo test test_fooo", 101, "no test target");
-        assert_eq!(healed.as_deref(), Some("cargo test test_foo"));
-
-        // Slow server triggers timeout fail-open
-        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let slow_addr = slow_listener.local_addr().unwrap();
-        thread::spawn(move || {
-            if let Ok((_stream, _)) = slow_listener.accept() {
-                thread::sleep(Duration::from_millis(500));
-            }
-        });
-        let slow_cfg = ResolvedHealConfig {
-            timeout_ms: 100,
-            endpoint: format!("http://{slow_addr}/v1"),
-            ..cfg
-        };
-        assert_eq!(
-            request_healed_command(&slow_cfg, "/repo", "cargo test test_fooo", 101, "err"),
-            None
-        );
     }
 }

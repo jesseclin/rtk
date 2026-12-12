@@ -196,7 +196,6 @@ pub(crate) fn decide(cmd: &str, verdict: PermissionVerdict, deny_rules: DenyRule
         &transparent_prefixes,
         deny_rules.permit_wrap().then_some(|| deny_rules),
         crate::discover::fish_script::try_wrap,
-        crate::core::config::heal_enabled(),
     )
 }
 
@@ -249,28 +248,7 @@ pub(crate) fn decide_with_wrap(
     )
 }
 
-/// The engine with an explicit `heal` switch and no wrap authority, so a test
-/// states whether auto-healing is on instead of writing a config file for it.
-#[cfg(test)]
-pub(crate) fn decide_with_heal(
-    cmd: &str,
-    verdict: PermissionVerdict,
-    excluded: &[String],
-    transparent_prefixes: &[String],
-    heal: bool,
-) -> HookDecision {
-    decide_core(
-        cmd,
-        verdict,
-        excluded,
-        transparent_prefixes,
-        None::<fn() -> DenyRules>,
-        crate::discover::fish_script::try_wrap,
-        heal,
-    )
-}
-
-/// [`decide_core`] with auto-healing off, for tests of the wrap gates.
+/// [`decide_core`] with an explicit wrap authority, for tests of the wrap gates.
 #[cfg(test)]
 fn decide_with_attestation(
     cmd: &str,
@@ -287,7 +265,6 @@ fn decide_with_attestation(
         transparent_prefixes,
         attest,
         wrap_fish,
-        false,
     )
 }
 
@@ -301,7 +278,6 @@ fn decide_core(
     transparent_prefixes: &[String],
     attest: Option<impl FnOnce() -> DenyRules>,
     wrap_fish: fn(&str) -> Option<String>,
-    heal: bool,
 ) -> HookDecision {
     if verdict == PermissionVerdict::Deny {
         return HookDecision::Deny;
@@ -349,18 +325,6 @@ fn decide_core(
             PermissionVerdict::Allow => HookDecision::AllowRewrite(cmd.to_string()),
             _ => HookDecision::AskRewrite(cmd.to_string(), AskOwner::Host),
         };
-    }
-
-    if heal && crate::cmds::system::heal_cmd::safety::is_eligible_command(cmd) {
-        let compiled = crate::discover::registry::compile_exclude_patterns(excluded);
-        let is_excluded = crate::discover::registry::is_excluded(trimmed, &compiled);
-        if !is_excluded {
-            let rewritten = format!("rtk heal -- {trimmed}");
-            return match verdict {
-                PermissionVerdict::Allow => HookDecision::AllowRewrite(rewritten),
-                _ => HookDecision::AskRewrite(rewritten, AskOwner::Host),
-            };
-        }
     }
 
     match rewrite_command(cmd, excluded, transparent_prefixes) {
@@ -436,7 +400,6 @@ fn decide_for_agent_at_with_attestation(
     if cwd.is_some_and(in_claude_worktree) {
         excluded.push("git".to_string());
     }
-    let heal = crate::core::config::heal_enabled();
     suppress_identity(
         cmd,
         decide_core(
@@ -446,9 +409,89 @@ fn decide_for_agent_at_with_attestation(
             &transparent_prefixes,
             attest,
             crate::discover::fish_script::try_wrap,
-            heal,
         ),
     )
+}
+
+/// Wrap `cmd` as `rtk heal --host <host> -- <cmd>` when `[heal]` is on and the
+/// host is one `rtk heal` can check rules for. `None` means: decide as usual.
+///
+/// Only Claude Code, Codex and Antigravity (with `[heal] antigravity = true`)
+/// are wrapped: `rtk heal` runs the repaired command itself, so it must be able
+/// to read the host's rules. Copilot shares [`Host::Claude`] for its verdict
+/// but is not a host `rtk heal` knows, so its hook never calls this.
+///
+/// This is a security gate, so every doubt means no wrap: the command must be
+/// allowed or unmatched, eligible, not excluded, not `git` in a Claude Code
+/// worktree (#3864), and not denied or asked by the host's own rules.
+pub(crate) fn heal_decision(
+    cmd: &str,
+    verdict: PermissionVerdict,
+    host: Host,
+    cwd: Option<&str>,
+) -> Option<HookDecision> {
+    // The flag first: with heal off the hook path does no other work.
+    let config = crate::core::config::cached_config();
+    if !config.heal.enabled {
+        return None;
+    }
+    heal_decision_with(
+        cmd,
+        verdict,
+        host,
+        cwd,
+        config.heal.antigravity,
+        &config.hooks.exclude_commands,
+        crate::cmds::system::heal_cmd::policy::blocked,
+    )
+}
+
+/// [`heal_decision`] with heal on and its settings and rule check passed in,
+/// so a test never reads the machine's config or rules.
+///
+/// `blocked` may spawn `codex`, so it runs after every other check.
+fn heal_decision_with(
+    cmd: &str,
+    verdict: PermissionVerdict,
+    host: Host,
+    cwd: Option<&str>,
+    antigravity: bool,
+    excluded: &[String],
+    blocked: impl FnOnce(&[String], Host) -> bool,
+) -> Option<HookDecision> {
+    let name = match host {
+        Host::Claude => "claude",
+        Host::Codex => "codex",
+        Host::Antigravity if antigravity => "antigravity",
+        _ => return None,
+    };
+    if !matches!(
+        verdict,
+        PermissionVerdict::Allow | PermissionVerdict::Default
+    ) {
+        return None;
+    }
+    if !crate::cmds::system::heal_cmd::safety::is_eligible_command(cmd) {
+        return None;
+    }
+    let argv = crate::cmds::system::heal_cmd::safety::split_simple_argv(cmd)?;
+    let trimmed = cmd.trim();
+    let mut patterns = excluded.to_vec();
+    if cwd.is_some_and(in_claude_worktree) {
+        patterns.push("git".to_string());
+    }
+    let compiled = crate::discover::registry::compile_exclude_patterns(&patterns);
+    if crate::discover::registry::is_excluded(trimmed, &compiled) {
+        return None;
+    }
+    if blocked(&argv, host) {
+        return None;
+    }
+    let rewritten = format!("rtk heal --host {name} -- {trimmed}");
+    Some(match verdict {
+        PermissionVerdict::Allow => HookDecision::AllowRewrite(rewritten),
+        _ => HookDecision::AskRewrite(rewritten, AskOwner::Host),
+    })
 }
 
 /// Whether `cwd` is inside a worktree Claude Code manages
@@ -642,9 +685,18 @@ impl AgentPath {
     pub(crate) fn decide(&self, cmd: &str) -> HookDecision {
         if matches!(self, Self::ClaudeHook) {
             let permissions = super::permissions::check_claude_hook_command(cmd);
+            if let Some(healed) = heal_decision(cmd, permissions.verdict, Host::Claude, None) {
+                return healed;
+            }
             return decide_for_claude_hook_at(cmd, &permissions, None);
         }
         let verdict = self.verdict(cmd);
+        // Copilot is `InProcess(Host::Claude)` and is never wrapped.
+        if let Self::InProcess(host @ (Host::Codex | Host::Antigravity)) = self
+            && let Some(healed) = heal_decision(cmd, verdict, *host, None)
+        {
+            return healed;
+        }
         self.approval_owner().apply(
             decide_for_agent(cmd, verdict, DenyRules::Unattested),
             verdict,
@@ -1408,74 +1460,252 @@ mod tests {
         });
     }
 
+    // --- `rtk heal` wrapping ---
+
+    fn heal(cmd: &str, verdict: PermissionVerdict, host: Host) -> Option<HookDecision> {
+        heal_decision_with(cmd, verdict, host, None, true, &[], |_, _| false)
+    }
+
     #[test]
-    fn test_decide_with_heal_wraps_eligible_commands_when_enabled() {
+    fn test_heal_wraps_with_the_host_name() {
+        for (host, name) in [
+            (Host::Claude, "claude"),
+            (Host::Codex, "codex"),
+            (Host::Antigravity, "antigravity"),
+        ] {
+            assert_eq!(
+                heal("git status", PermissionVerdict::Default, host),
+                Some(HookDecision::AskRewrite(
+                    format!("rtk heal --host {name} -- git status"),
+                    AskOwner::Host
+                ))
+            );
+            assert_eq!(
+                heal("  cargo test test_foo ", PermissionVerdict::Allow, host),
+                Some(HookDecision::AllowRewrite(format!(
+                    "rtk heal --host {name} -- cargo test test_foo"
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn test_heal_only_in_the_three_hosts() {
+        for host in [
+            Host::Cursor,
+            Host::Gemini,
+            Host::Trae,
+            Host::Droid,
+            Host::Vibe,
+            Host::OpenCode,
+        ] {
+            assert_eq!(heal("git status", PermissionVerdict::Allow, host), None);
+        }
         assert_eq!(
-            decide_with_heal(
-                "cargo test test_foo",
+            heal_decision_with(
+                "git status",
                 PermissionVerdict::Allow,
+                Host::Antigravity,
+                None,
+                false,
                 &[],
-                &[],
-                true
+                |_, _| false
             ),
-            HookDecision::AllowRewrite("rtk heal -- cargo test test_foo".to_string())
-        );
-        assert_eq!(
-            decide_with_heal(
-                "grep -rn pattern src/",
-                PermissionVerdict::Default,
-                &[],
-                &[],
-                true
-            ),
-            HookDecision::AskRewrite(
-                "rtk heal -- grep -rn pattern src/".to_string(),
-                AskOwner::Host
-            )
+            None
         );
     }
 
     #[test]
-    fn test_decide_with_heal_skips_ineligible_denied_or_already_wrapped() {
-        // Denied command stays Deny
+    fn test_heal_needs_allow_or_default() {
+        for verdict in [
+            PermissionVerdict::Ask,
+            PermissionVerdict::Deny,
+            PermissionVerdict::Defer,
+        ] {
+            assert_eq!(heal("git status", verdict, Host::Claude), None);
+        }
+    }
+
+    #[test]
+    fn test_heal_skips_ineligible_and_wrapped_commands() {
+        for cmd in [
+            "rm -rf target",
+            "cargo build",
+            "git status && ls",
+            "ls > out",
+            "cat $(pwd)",
+            "rtk heal -- git status",
+            "rtk git status",
+            "",
+        ] {
+            assert_eq!(
+                heal(cmd, PermissionVerdict::Allow, Host::Claude),
+                None,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_heal_skips_excluded_commands_and_git_in_a_claude_worktree() {
+        let wrap = |cmd: &str, excluded: &[String], cwd: Option<&str>| {
+            heal_decision_with(
+                cmd,
+                PermissionVerdict::Allow,
+                Host::Claude,
+                cwd,
+                true,
+                excluded,
+                |_, _| false,
+            )
+        };
+        assert_eq!(wrap("grep -rn foo src", &["grep".to_string()], None), None);
+        // An exclusion is anchored at the command, not any argument.
         assert_eq!(
-            decide_with_heal("cargo test", PermissionVerdict::Deny, &[], &[], true),
-            HookDecision::Deny
+            wrap("cargo test test_git_sync", &["git".to_string()], None),
+            Some(HookDecision::AllowRewrite(
+                "rtk heal --host claude -- cargo test test_git_sync".to_string()
+            ))
         );
-        // Destructive command is not wrapped with heal
+        let worktree = Some("/r/.claude/worktrees/x");
+        assert_eq!(wrap("git status", &[], worktree), None);
         assert_eq!(
-            decide_with_heal("rm -rf target", PermissionVerdict::Allow, &[], &[], true),
-            HookDecision::Defer
+            wrap("ls src", &[], worktree),
+            Some(HookDecision::AllowRewrite(
+                "rtk heal --host claude -- ls src".to_string()
+            ))
         );
-        // Already wrapped with rtk heal is not double-wrapped
+    }
+
+    #[test]
+    fn test_heal_skips_what_the_host_rules_block() {
+        let seen = std::cell::RefCell::new(None);
         assert_eq!(
-            decide_with_heal(
+            heal_decision_with(
+                "git status --short",
+                PermissionVerdict::Default,
+                Host::Codex,
+                None,
+                true,
+                &[],
+                |argv, host| {
+                    *seen.borrow_mut() = Some((argv.to_vec(), host));
+                    true
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            seen.into_inner(),
+            Some((
+                vec![
+                    "git".to_string(),
+                    "status".to_string(),
+                    "--short".to_string()
+                ],
+                Host::Codex
+            ))
+        );
+    }
+
+    /// `blocked` may spawn `codex`, so it runs only after every cheap check.
+    #[test]
+    fn test_heal_checks_rules_last() {
+        let cases: [(&str, PermissionVerdict, Host, bool); 4] = [
+            ("git status", PermissionVerdict::Allow, Host::Cursor, true),
+            ("git status", PermissionVerdict::Ask, Host::Codex, true),
+            ("rm -rf x", PermissionVerdict::Allow, Host::Codex, true),
+            (
+                "git status",
+                PermissionVerdict::Allow,
+                Host::Antigravity,
+                false,
+            ),
+        ];
+        for (cmd, verdict, host, antigravity) in cases {
+            let called = std::cell::Cell::new(false);
+            assert_eq!(
+                heal_decision_with(cmd, verdict, host, None, antigravity, &[], |_, _| {
+                    called.set(true);
+                    false
+                }),
+                None
+            );
+            assert!(!called.get(), "{cmd} {verdict:?} {host:?}");
+        }
+        let called = std::cell::Cell::new(false);
+        heal_decision_with(
+            "grep -rn x src",
+            PermissionVerdict::Allow,
+            Host::Codex,
+            None,
+            true,
+            &["grep".to_string()],
+            |_, _| {
+                called.set(true);
+                false
+            },
+        );
+        assert!(!called.get(), "excluded");
+    }
+
+    /// `rtk hook check` reports the wrap the three hosts' hooks build, and no other.
+    #[test]
+    fn test_hook_check_wraps_only_for_the_three_hosts() {
+        let tmp = crate::core::test_isolation::tempdir();
+        let _cwd = crate::core::test_isolation::enter(tmp.path());
+        crate::core::test_isolation::with_root(tmp.path(), || {
+            let config = crate::core::user_dirs::config().expect("a test build has a config dir");
+            std::fs::create_dir_all(&config).expect("create config dir");
+            std::fs::write(
+                config.join(crate::core::constants::CONFIG_TOML),
+                "[heal]\nenabled = true\nantigravity = true\n",
+            )
+            .expect("write config.toml");
+            user_env::with_path("CODEX_HOME", Some(tmp.path().join("codex")), || {
+                user_env::with_path("CLAUDE_CONFIG_DIR", Some(tmp.path().join("cfg")), || {
+                    for agent in ["claude", "codex", "antigravity"] {
+                        let path = AgentPath::lookup(agent).expect("known agent");
+                        assert_eq!(
+                            path.decide("git status"),
+                            HookDecision::AskRewrite(
+                                format!("rtk heal --host {agent} -- git status"),
+                                AskOwner::Host
+                            )
+                        );
+                    }
+                    for agent in ["copilot", "cursor", "gemini", "pi", "cline"] {
+                        let path = AgentPath::lookup(agent).expect("known agent");
+                        let decision = format!("{:?}", path.decide("git status"));
+                        assert!(!decision.contains("rtk heal"), "{agent}: {decision}");
+                    }
+                });
+            });
+        });
+    }
+
+    /// The engine no longer wraps: heal is decided per host, before it.
+    #[test]
+    fn test_decide_keeps_the_rtk_heal_identity_and_never_wraps() {
+        assert_eq!(
+            decide_with_params(
                 "rtk heal -- cargo test",
                 PermissionVerdict::Allow,
                 &[],
                 &[],
-                true
+                DenyRules::Unattested
             ),
             HookDecision::AllowRewrite("rtk heal -- cargo test".to_string())
         );
-        // When heal = false, standard rtk rewrite behavior is preserved
         assert_eq!(
-            decide_with_heal("cargo test", PermissionVerdict::Allow, &[], &[], false),
-            HookDecision::AllowRewrite("rtk cargo test".to_string())
-        );
-    }
-
-    #[test]
-    fn test_decide_with_heal_does_not_exclude_commands_with_argument_containing_git() {
-        assert_eq!(
-            decide_with_heal(
-                "cargo test test_git_sync",
+            decide_with_params(
+                "cargo test",
                 PermissionVerdict::Allow,
-                &["git".to_string()],
                 &[],
-                true
+                &[],
+                DenyRules::Unattested
             ),
-            HookDecision::AllowRewrite("rtk heal -- cargo test test_git_sync".to_string())
+            HookDecision::AllowRewrite("rtk cargo test".to_string())
         );
     }
 }

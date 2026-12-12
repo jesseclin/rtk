@@ -162,28 +162,45 @@ pub(crate) mod test_server {
         headers: &'static str,
         body: impl Into<Vec<u8>>,
     ) -> (u16, JoinHandle<String>) {
-        let body = body.into();
+        let (port, server) = serve_each(vec![(status, headers, body.into())]);
+        let server = std::thread::spawn(move || {
+            let mut requests = server.join().expect("server");
+            requests.remove(0)
+        });
+        (port, server)
+    }
+
+    /// Answers one request per entry of `responses`, in order, each on its own
+    /// connection, with that status, headers and body; the handle yields the raw
+    /// requests.
+    pub(crate) fn serve_each(
+        responses: Vec<(&'static str, &'static str, Vec<u8>)>,
+    ) -> (u16, JoinHandle<Vec<String>>) {
         // nosemgrep: raw-socket-usage -- test-only stand-in for an HTTP endpoint
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while !is_complete(&request) {
-                let n = stream.read(&mut chunk).expect("read");
-                assert!(n > 0, "client closed before sending the whole request");
-                request.extend_from_slice(&chunk[..n]);
+            let mut requests = Vec::new();
+            for (status, headers, body) in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !is_complete(&request) {
+                    let n = stream.read(&mut chunk).expect("read");
+                    assert!(n > 0, "client closed before sending the whole request");
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\n\r\n",
+                    body.len()
+                )
+                .expect("write");
+                // A client that stops at a body limit may hang up mid-body.
+                let _ = stream.write_all(&body);
+                requests.push(String::from_utf8_lossy(&request).into_owned());
             }
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\n\r\n",
-                body.len()
-            )
-            .expect("write");
-            // A client that stops at a body limit may hang up mid-body.
-            let _ = stream.write_all(&body);
-            String::from_utf8_lossy(&request).into_owned()
+            requests
         });
         (port, server)
     }

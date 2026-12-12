@@ -1,0 +1,5 @@
+cargo test: 1 errors, 0 warnings (0 crates)
+error: unexpected argument '--al-targets' found
+
+  tip: a similar argument exists: '--all-targets'
+  tip: to pass '--al-targets' as a value, use '-- --al-targets'

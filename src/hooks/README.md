@@ -230,6 +230,25 @@ rewrite`, since it is inherited by every child process. See `decision.rs`'s
 | OpenClaw (`openclaw/index.ts` → `rtk rewrite`) | Host-owned approval (`RTK_REWRITE_HOST=openclaw`) | Rewrite with no RTK prompt when no rule matched; an explicit `Ask` still exits 3 and the plugin prompts. OpenClaw's `tools.exec.mode`/`security`/`ask` decide. A `Deny` still exits 2 and the plugin blocks the call |
 | Google Antigravity (rtk hook antigravity) | Native approval runs after rewrite | allow with overwrite.CommandLine — Antigravity evaluates permissions after hook |
 
+### `rtk heal` wrap
+
+With `[heal] enabled = true`, an eligible command is handed back as
+`rtk heal --host <host> -- <command>` (`decision::heal_decision`). Only three
+hooks call it, ahead of the normal decision: `rtk hook claude`, `rtk hook codex`
+and `rtk hook antigravity` (the last only with `[heal] antigravity = true`), plus
+`rtk hook check` for those agents. Copilot shares `Host::Claude` for its verdict
+but is not a host `rtk heal` can check rules for, so it never wraps; neither do
+`rtk rewrite` and its delegates. The flag is read first, so with heal off the
+hook does no extra work.
+
+It is a security gate, so every doubt leaves the normal rewrite in place: the
+verdict must be `Allow` or `Default`, the command eligible (simple argv, a
+read-only tool) and not in `exclude_commands`, not `git` inside a Claude Code
+worktree (#3864), and not denied or asked by the host's own rules
+(`heal_cmd::policy::blocked`, which may spawn `codex execpolicy` and so runs
+last). Each host renders the wrap as it renders any rewrite: Codex still emits
+its protocol-level `allow`, Antigravity `allow` plus `overwrite`.
+
 ### Implementation
 
 - `permissions.rs` — loads deny/ask/allow rules, evaluates precedence, returns `PermissionVerdict`
