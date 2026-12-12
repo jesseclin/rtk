@@ -17,7 +17,7 @@ use crate::core::shell::{
     Launch, command_from_args, display_command, program_name, quote_word, spawn_failure,
 };
 use crate::core::tracking::{HealRecord, Tracker};
-use crate::core::user_dirs;
+use crate::core::{user_dirs, user_env};
 use crate::discover::registry::rewrite_command;
 use crate::hooks::permissions::Host;
 use anyhow::{Context, Result};
@@ -106,7 +106,7 @@ pub fn execute(
     }
     // A repair must not read more than the command asked for, where the
     // rules limit what may be read.
-    if (turns_on_recursion(command, &fixed) && policy::has_read_rules(host))
+    if (widens_read(command, &fixed) && policy::has_read_rules(host))
         || policy::blocked(&fixed, host)
     {
         record.outcome = "refused";
@@ -351,37 +351,69 @@ fn filtered_argv(argv: &[String]) -> Option<Vec<String>> {
 
 /// Makes `cmd` print the English messages the rules match, wherever it runs.
 ///
-/// `LC_MESSAGES` picks the language of messages and leaves file names and
-/// character handling to the user's locale. GNU gettext reads `LANGUAGE` before
-/// it, so that is set too, and `LC_ALL` is dropped because it overrides
-/// `LC_MESSAGES`. Only heal's own children get this.
+/// `LC_MESSAGES` picks the language of messages. GNU gettext reads `LANGUAGE`
+/// before it, so that is set too. `LC_ALL` overrides both, so it is dropped; its
+/// value moves to the other categories (`LC_CTYPE` and the rest), which keeps
+/// the user's encoding, sort order and number formats. Only heal's own children
+/// get this.
 fn english_messages(cmd: &mut Command) {
+    if let Some(all) = user_env::var_os("LC_ALL") {
+        for category in [
+            "LC_CTYPE",
+            "LC_COLLATE",
+            "LC_TIME",
+            "LC_NUMERIC",
+            "LC_MONETARY",
+        ] {
+            cmd.env(category, &all);
+        }
+    }
     cmd.env("LC_MESSAGES", "C")
         .env("LANGUAGE", "C")
         .env_remove("LC_ALL");
 }
 
-/// Whether `fixed`, the command `old` with one flag replaced, turns on
-/// recursion that `old` did not: more files read than the user asked for.
-fn turns_on_recursion(old: &[String], fixed: &[String]) -> bool {
+/// Flags that make a search or a find reach hidden, ignored, symlinked or binary
+/// files it would not have read.
+const WIDENING_LONG: &[&str] = &[
+    "--hidden",
+    "--no-ignore",
+    "--unrestricted",
+    "--follow",
+    "--text",
+    "--binary",
+];
+
+/// Whether `fixed`, the command `old` with one flag replaced, reads more than
+/// `old` would have: it turns on recursion, or adds a flag that reaches hidden,
+/// ignored, symlinked or binary files.
+fn widens_read(old: &[String], fixed: &[String]) -> bool {
     let program = fixed
         .first()
         .and_then(|arg| Path::new(arg).file_name()?.to_str());
-    match program {
-        Some("grep") => {
-            search::grep_reads_directories(&fixed[1..])
-                && !search::grep_reads_directories(&old[1..])
-        }
-        // ls takes no other spelling of `--recursive` as a replaced flag
-        // (`-R` is a single-dash flag, which a repair never adds).
-        Some("ls") => old.iter().zip(fixed).any(|(was, now)| {
-            was != now
-                && now
-                    .strip_prefix("--")
-                    .is_some_and(|name| name.len() >= 3 && "recursive".starts_with(name))
+    let changed = || old.iter().zip(fixed).filter(|(was, now)| was != now);
+    let widening_flag = match program {
+        Some("rg" | "grep") => changed().any(|(_, now)| {
+            now.split('=')
+                .next()
+                .is_some_and(|flag| WIDENING_LONG.iter().any(|w| flag.starts_with(w)))
         }),
+        Some("find") => changed().any(|(_, now)| now == "-follow"),
         _ => false,
-    }
+    };
+    widening_flag
+        || match program {
+            Some("grep") => {
+                search::grep_reads_directories(&fixed[1..])
+                    && !search::grep_reads_directories(&old[1..])
+            }
+            // `-R` is a single-dash flag, which a repair never adds.
+            Some("ls") => changed().any(|(_, now)| {
+                now.strip_prefix("--")
+                    .is_some_and(|name| name.len() >= 3 && "recursive".starts_with(name))
+            }),
+            _ => false,
+        }
 }
 
 fn ran_from(output: Output) -> Ran {
@@ -881,7 +913,7 @@ mod tests {
             let old = argv(old);
             let mut fixed = old.clone();
             fixed[1] = new.to_string();
-            turns_on_recursion(&old, &fixed)
+            widens_read(&old, &fixed)
         };
         assert!(on("ls --recursiv", "--recursive"));
         assert!(on("ls --recur", "--recursive"));
@@ -900,9 +932,96 @@ mod tests {
     }
 
     #[test]
+    fn which_repairs_reach_more_files() {
+        let on = |old: &str, new: &str| {
+            let old = argv(old);
+            let mut fixed = old.clone();
+            fixed[1] = new.to_string();
+            widens_read(&old, &fixed)
+        };
+        for (old, new) in [
+            ("rg --hiden foo", "--hidden"),
+            ("rg --no-ignor foo", "--no-ignore"),
+            ("rg --no-ignore-vc foo", "--no-ignore-vcs"),
+            ("rg --unrestrictd foo", "--unrestricted"),
+            ("rg --folow foo", "--follow"),
+            ("rg --tex foo", "--text"),
+            ("grep --tex foo f", "--text"),
+            ("find . -folow", "-follow"),
+        ] {
+            let mut fixed = argv(old);
+            fixed[if old.starts_with("find") { 2 } else { 1 }] = new.to_string();
+            assert!(widens_read(&argv(old), &fixed), "{old} -> {new}");
+        }
+        assert!(!on("rg --colr foo", "--color"));
+        assert!(!on("rg --line-numbr foo", "--line-number"));
+    }
+
+    #[test]
+    fn flag_repair_that_reaches_more_files_is_refused_when_reads_are_restricted() {
+        let error = || ran(b"", "grep: unrecognized option '--tex'\n", 2);
+        in_project(|project| {
+            claude_rules(project, r#"{"deny":["Read(.env)"]}"#);
+            let (outcome, calls) = heal_by_model(
+                "<replacement>--text</replacement>",
+                &argv("grep --tex foo f"),
+                vec![error()],
+            );
+            assert_eq!(outcome_of(&outcome), "refused");
+            assert_eq!(calls.len(), 1);
+        });
+        in_project(|_| {
+            let (outcome, calls) = heal_by_model(
+                "<replacement>--text</replacement>",
+                &argv("grep --tex foo f"),
+                vec![error(), ran(b"foo\n", "", 0)],
+            );
+            assert_eq!(outcome_of(&outcome), "fixed");
+            assert_eq!(calls[1], argv("grep --text foo f"));
+        });
+    }
+
+    #[test]
+    fn english_messages_keep_the_users_locale() {
+        let env_of = |all: Option<&str>| {
+            user_env::with_vars(
+                &[("LC_ALL", all), ("LC_CTYPE", Some("fr_FR.UTF-8"))],
+                || {
+                    let mut cmd = Command::new("tool");
+                    english_messages(&mut cmd);
+                    cmd.get_envs()
+                        .map(|(k, v)| {
+                            (
+                                k.to_string_lossy().into_owned(),
+                                v.map(|v| v.to_string_lossy().into_owned()),
+                            )
+                        })
+                        .collect::<std::collections::HashMap<_, _>>()
+                },
+            )
+        };
+        let env = env_of(Some("de_DE.UTF-8"));
+        for key in [
+            "LC_CTYPE",
+            "LC_COLLATE",
+            "LC_TIME",
+            "LC_NUMERIC",
+            "LC_MONETARY",
+        ] {
+            assert_eq!(env[key].as_deref(), Some("de_DE.UTF-8"), "{key}");
+        }
+        assert_eq!(env["LC_ALL"], None);
+        assert_eq!(env["LC_MESSAGES"].as_deref(), Some("C"));
+        // Without LC_ALL the user's own categories are left alone.
+        let env = env_of(None);
+        assert!(!env.contains_key("LC_COLLATE"));
+        assert!(!env.contains_key("LC_CTYPE"));
+    }
+
+    #[test]
     fn heal_runs_commands_with_english_messages() {
         let mut cmd = Command::new("tool");
-        english_messages(&mut cmd);
+        user_env::with_vars(&[("LC_ALL", None)], || english_messages(&mut cmd));
         let env: Vec<_> = cmd.get_envs().collect();
         let set = |key: &str| env.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
         assert_eq!(set("LC_MESSAGES"), Some(Some(std::ffi::OsStr::new("C"))));

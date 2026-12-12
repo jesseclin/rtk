@@ -683,7 +683,13 @@ fn every_variable_rtk_reads_is_redirected_for_a_child() {
     let envs: Vec<_> = cmd.get_envs().collect();
     let mut leaks: Vec<_> = read
         .iter()
-        .filter(|(_, name)| {
+        .filter(|(file, name)| {
+            // `rtk heal` copies the locale to the children it runs, which
+            // behave as the developer's shell has it: it changes nothing rtk
+            // itself does.
+            if file == "src/cmds/system/heal_cmd/mod.rs" && *name == "LC_ALL" {
+                return false;
+            }
             // Windows looks names up regardless of case.
             let entry = envs
                 .iter()
