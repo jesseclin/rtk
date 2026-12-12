@@ -104,7 +104,11 @@ pub fn execute(
     if !safety::is_eligible_argv(&fixed) {
         return Ok(original(first, Some(record)));
     }
-    if policy::blocked(&fixed, host) {
+    // A repair must not read more than the command asked for, where the
+    // rules limit what may be read.
+    if (turns_on_recursion(command, &fixed) && policy::has_read_rules(host))
+        || policy::blocked(&fixed, host)
+    {
         record.outcome = "refused";
         let mut outcome = original(first, Some(record));
         if !outcome.stderr.is_empty() && !outcome.stderr.ends_with(b"\n") {
@@ -257,11 +261,10 @@ fn run_filtered(argv: &[String], inherit_stdin: bool) -> Result<Ran> {
         return run_raw(argv, stdin());
     };
     let exe = std::env::current_exe().context("Failed to locate the rtk executable")?;
-    let output = Command::new(exe)
-        .args(&args)
-        .stdin(stdin())
-        .output()
-        .context("Failed to run the filtered command")?;
+    let mut cmd = Command::new(exe);
+    cmd.args(&args).stdin(stdin());
+    english_messages(&mut cmd);
+    let output = cmd.output().context("Failed to run the filtered command")?;
     Ok(ran_from(output))
 }
 
@@ -346,6 +349,41 @@ fn filtered_argv(argv: &[String]) -> Option<Vec<String>> {
     )
 }
 
+/// Makes `cmd` print the English messages the rules match, wherever it runs.
+///
+/// `LC_MESSAGES` picks the language of messages and leaves file names and
+/// character handling to the user's locale. GNU gettext reads `LANGUAGE` before
+/// it, so that is set too, and `LC_ALL` is dropped because it overrides
+/// `LC_MESSAGES`. Only heal's own children get this.
+fn english_messages(cmd: &mut Command) {
+    cmd.env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C")
+        .env_remove("LC_ALL");
+}
+
+/// Whether `fixed`, the command `old` with one flag replaced, turns on
+/// recursion that `old` did not: more files read than the user asked for.
+fn turns_on_recursion(old: &[String], fixed: &[String]) -> bool {
+    let program = fixed
+        .first()
+        .and_then(|arg| Path::new(arg).file_name()?.to_str());
+    match program {
+        Some("grep") => {
+            search::grep_reads_directories(&fixed[1..])
+                && !search::grep_reads_directories(&old[1..])
+        }
+        // ls takes no other spelling of `--recursive` as a replaced flag
+        // (`-R` is a single-dash flag, which a repair never adds).
+        Some("ls") => old.iter().zip(fixed).any(|(was, now)| {
+            was != now
+                && now
+                    .strip_prefix("--")
+                    .is_some_and(|name| name.len() >= 3 && "recursive".starts_with(name))
+        }),
+        _ => false,
+    }
+}
+
 fn ran_from(output: Output) -> Ran {
     Ran {
         exit_code: crate::core::utils::exit_code_from_output(&output, "heal"),
@@ -353,6 +391,13 @@ fn ran_from(output: Output) -> Ran {
         stdout: output.stdout,
         stderr: output.stderr,
     }
+}
+
+fn english_run(cmd: &mut Command, stdin: Stdio) -> Result<Output> {
+    english_messages(cmd);
+    cmd.stdin(stdin)
+        .output()
+        .context("Failed to execute command")
 }
 
 fn run_raw(command: &[String], stdin: Stdio) -> Result<Ran> {
@@ -363,11 +408,7 @@ fn run_raw(command: &[String], stdin: Stdio) -> Result<Ran> {
         signalled: false,
     };
     match command_from_args(command, None).context("Failed to prepare command")? {
-        Launch::Ready(mut cmd) => match cmd
-            .stdin(stdin)
-            .output()
-            .context("Failed to execute command")
-        {
+        Launch::Ready(mut cmd) => match english_run(&mut cmd, stdin) {
             Ok(output) => Ok(ran_from(output)),
             Err(error) => match spawn_failure(program_name(command, None), &error) {
                 Some(outcome) => Ok(unrunnable(outcome.message, outcome.code)),
@@ -429,6 +470,7 @@ mod tests {
     const GIT_LOG: &str = include_str!("../../../../tests/fixtures/heal/git_log_flag.txt");
     const CARGO_TEST: &str = include_str!("../../../../tests/fixtures/heal/cargo_test_flag.txt");
     const LS: &str = include_str!("../../../../tests/fixtures/heal/ls_path.txt");
+    const GREP_FLAG: &str = include_str!("../../../../tests/fixtures/heal/grep_flag.txt");
     const GREP_PATH: &str = include_str!("../../../../tests/fixtures/heal/grep_path.txt");
     const CAT_READ: &str = include_str!("../../../../tests/fixtures/heal/cat_path_read.txt");
     const HEAD_READ: &str = include_str!("../../../../tests/fixtures/heal/head_path_read.txt");
@@ -792,6 +834,89 @@ mod tests {
             assert_eq!(outcome_of(&outcome), "fixed");
             assert_eq!(calls[1], argv("grep -rn foo src"));
         });
+    }
+
+    #[test]
+    fn flag_repair_that_turns_on_recursion_is_refused_when_reads_are_restricted() {
+        let flag_error = || ran(b"", GREP_FLAG, 2);
+        in_project(|project| {
+            claude_rules(project, r#"{"deny":["Read(.env)"]}"#);
+            let (outcome, calls) = heal_by_model(
+                "<replacement>--recursive</replacement>",
+                &argv("grep --recursivx foo ."),
+                vec![flag_error()],
+            );
+            assert_eq!(outcome_of(&outcome), "refused");
+            assert_eq!(calls.len(), 1);
+            assert!(text(&outcome.stderr).contains("rtk: not run"));
+        });
+        // Without read rules the flag is fixed.
+        in_project(|_| {
+            let (outcome, calls) = heal_by_model(
+                "<replacement>--recursive</replacement>",
+                &argv("grep --recursivx foo ."),
+                vec![flag_error(), ran(b"./a:foo\n", "", 0)],
+            );
+            assert_eq!(outcome_of(&outcome), "fixed");
+            assert_eq!(calls[1], argv("grep --recursive foo ."));
+        });
+        // A repair that leaves recursion as it was is not widened.
+        in_project(|project| {
+            claude_rules(project, r#"{"deny":["Read(.env)"]}"#);
+            let (outcome, _) = heal_by_model(
+                "<replacement>--line-number</replacement>",
+                &argv("grep -r --line-numbr foo ."),
+                vec![
+                    ran(b"", "grep: unrecognized option '--line-numbr'\n", 2),
+                    ran(b"", "", 1),
+                ],
+            );
+            assert_eq!(outcome_of(&outcome), "fixed");
+        });
+    }
+
+    #[test]
+    fn which_repairs_turn_on_recursion() {
+        let on = |old: &str, new: &str| {
+            let old = argv(old);
+            let mut fixed = old.clone();
+            fixed[1] = new.to_string();
+            turns_on_recursion(&old, &fixed)
+        };
+        assert!(on("ls --recursiv", "--recursive"));
+        assert!(on("ls --recur", "--recursive"));
+        assert!(on("grep --recursivx foo .", "--recursive"));
+        assert!(on(
+            "grep --dereference-recursivx foo .",
+            "--dereference-recursive"
+        ));
+        assert!(on(
+            "grep --directoriez=recurse foo .",
+            "--directories=recurse"
+        ));
+        assert!(!on("ls --reverss", "--reverse"));
+        assert!(!on("grep --colr foo .", "--color"));
+        assert!(!on("find --maxdepth", "--maxdepth"));
+    }
+
+    #[test]
+    fn heal_runs_commands_with_english_messages() {
+        let mut cmd = Command::new("tool");
+        english_messages(&mut cmd);
+        let env: Vec<_> = cmd.get_envs().collect();
+        let set = |key: &str| env.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+        assert_eq!(set("LC_MESSAGES"), Some(Some(std::ffi::OsStr::new("C"))));
+        assert_eq!(set("LANGUAGE"), Some(Some(std::ffi::OsStr::new("C"))));
+        assert_eq!(set("LC_ALL"), Some(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_raw_gives_the_child_english_messages() {
+        let script = r#"printf '%s-%s-%s' "$LC_MESSAGES" "$LANGUAGE" "${LC_ALL-unset}""#;
+        let command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
+        let ran = run_raw(&command, Stdio::null()).expect("run");
+        assert_eq!(text(&ran.stdout), "C-C-unset");
     }
 
     fn grep_missing(command: &str) -> (Vec<String>, Ran) {

@@ -44,8 +44,8 @@ pub fn blocked(argv: &[String], host: Host) -> bool {
 /// Whether `host`'s rules would deny reading `path` or ask about it.
 ///
 /// Covers only `path` and its parents, not what is inside it. A caller offering
-/// a directory to a command that reads the contents under it (`grep`, `rg`)
-/// must also treat it as denied when [`has_read_rules`] is true.
+/// a directory to a command that reads what is under it (`grep -r`, `rg`, `ls`,
+/// `find`) must also treat it as denied when [`has_read_rules`] is true.
 pub fn read_denied(path: &Path, host: Host) -> bool {
     let Ok(cwd) = user_dirs::current_dir() else {
         return true;
@@ -551,12 +551,21 @@ mod tests {
         let mut cmd = fake_codex(slow);
         cmd.arg(&pid_file);
         let started = Instant::now();
-        assert!(codex_check_blocks(&mut cmd, Duration::from_millis(500)));
+        assert!(codex_check_blocks(&mut cmd, Duration::from_millis(1500)));
         assert!(started.elapsed() < Duration::from_secs(4));
-        // Killed and reaped.
+        // Killed and reaped. A loaded machine may start `sh` late: wait for
+        // the pid file rather than assume it is there.
         #[cfg(target_os = "linux")]
         {
-            let pid = std::fs::read_to_string(&pid_file).expect("pid");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let pid = loop {
+                let written = std::fs::read_to_string(&pid_file).unwrap_or_default();
+                if written.ends_with('\n') || Instant::now() >= deadline {
+                    break written;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert!(pid.ends_with('\n'), "sh never wrote its pid: {pid:?}");
             assert!(!Path::new("/proc").join(pid.trim()).exists());
         }
     }

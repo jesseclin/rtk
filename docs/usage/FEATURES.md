@@ -1456,6 +1456,13 @@ Key points:
   that deletes, moves, copies, forces or configures a branch: `git branch newname`
   is wrapped, and creates the branch as it does with heal off.
   `exclude_commands` applies, and `git` is not wrapped in a Claude Code worktree.
+- **English messages:** `rtk heal` runs the command, and the rerun, with
+  `LC_MESSAGES=C` and `LANGUAGE=C` and without `LC_ALL`, so the error text the
+  rules match is English on any machine. File names and character encoding keep
+  your locale; nothing outside `rtk heal` is changed.
+- **A repair never widens a read.** When your host has read rules, a repair that
+  turns on recursion (`grep --recursivx` to `--recursive`, `ls --recursiv` to
+  `--recursive`) is not run.
 - **The sandbox may stop it.** Codex and Antigravity can run commands without
   network access, and `rtk heal` runs inside that sandbox. If it cannot reach
   the model, the command runs and its error is printed as it was, unrepaired.
